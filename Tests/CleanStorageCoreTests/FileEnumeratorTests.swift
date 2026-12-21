@@ -39,7 +39,7 @@ final class FileEnumeratorTests: XCTestCase {
         XCTAssertEqual(Set(result.files.map(\.fileResourceIdentifier)).count, 1)
     }
 
-    func testFollowsSymlinkToFileOutsideRootAndDoesNotRecordSymlinkPath() throws {
+    func testSkipsExternalFileAndDirectoryLinksIncludingExplicitRoots() throws {
         let root = try TestSupport.makeTempDirectory()
         let outside = try TestSupport.makeTempDirectory()
         defer {
@@ -52,8 +52,35 @@ final class FileEnumeratorTests: XCTestCase {
         let link = root.appendingPathComponent("alias.txt")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
 
+        let directoryLink = root.appendingPathComponent("external")
+        try FileManager.default.createSymbolicLink(at: directoryLink, withDestinationURL: outside)
+
         let result = try FileEnumerator().enumerate(path: root.path)
-        XCTAssertEqual(result.files.map(\.path), [target.path])
+        XCTAssertTrue(result.files.isEmpty)
+        XCTAssertEqual(Set(result.skipped.map(\.path)), [link.path, directoryLink.path])
+        for entry in [link, directoryLink, directoryLink.appendingPathComponent("target.txt")] {
+            let direct = try FileEnumerator().enumerate(path: entry.path)
+            XCTAssertTrue(direct.files.isEmpty)
+            XCTAssertEqual(direct.skipped.map(\.path), [entry.path])
+        }
+    }
+
+    func testPrunesPackagesAndGitEvenWhenStartingInsideThem() throws {
+        let root = try TestSupport.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let names = ["Example.APP", "Kit.framework", "Tools.bundle", "Photos.photoslibrary", ".git", "Tool.plugin"]
+        for name in names {
+            let folder = root.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let file = folder.appendingPathComponent("data")
+            try TestSupport.write(file, string: "private")
+            XCTAssertTrue(try FileEnumerator().enumerate(path: file.path).files.isEmpty, name)
+        }
+        let ordinary = root.appendingPathComponent(".gitignore")
+        try TestSupport.write(ordinary, string: "ordinary")
+        let result = try FileEnumerator().enumerate(path: root.path)
+        XCTAssertEqual(result.files.map(\.path), [ordinary.path])
+        XCTAssertEqual(Set(result.skipped.map { URL(fileURLWithPath: $0.path).lastPathComponent }), Set(names))
     }
 
     func testSymlinkCycleDoesNotHang() throws {
@@ -69,6 +96,7 @@ final class FileEnumeratorTests: XCTestCase {
 
         let result = try FileEnumerator().enumerate(path: dir.path)
         XCTAssertEqual(result.files.count, 1)
+        XCTAssertEqual(result.skipped.map(\.path), [nested.appendingPathComponent("loop").path])
         XCTAssertEqual(URL(fileURLWithPath: result.files[0].path).lastPathComponent, "file.txt")
     }
 

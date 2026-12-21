@@ -2,6 +2,74 @@ import XCTest
 @testable import CleanStorageCore
 
 final class TrashMoverTests: XCTestCase {
+    private struct UnexpectedTrasher: FileTrashing {
+        func trashItem(at path: String) throws {
+            XCTFail("Unexpected trash request for \(path)")
+        }
+    }
+
+    private func assertBlockedAfterScan(
+        _ change: (URL, URL, inout TrashPlan) throws -> Void
+    ) throws {
+        let dir = try TestSupport.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keep = dir.appendingPathComponent("a")
+        let extra = dir.appendingPathComponent("b")
+        let bytes = Data(repeating: 1, count: FileHasher.chunkSize * 3)
+        try TestSupport.write(keep, data: bytes)
+        try TestSupport.write(extra, data: bytes)
+        let scan = try ScanEngine().scanWithRecords(path: dir.path)
+        var plan = TrashPlanner.plan(groups: scan.result.groups, records: scan.records)
+        try XCTUnwrap(plan.kept.first)
+        try XCTUnwrap(plan.pending.first)
+        try change(keep, extra, &plan)
+
+        let result = TrashMover(trasher: UnexpectedTrasher()).apply(plan)
+        XCTAssertTrue(result.moved.isEmpty)
+        XCTAssertEqual(result.failed.map(\.path), [extra.path])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: extra.path))
+    }
+
+    private func changeMiddle(_ url: URL, item: inout TrashItem) throws {
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.seek(toOffset: UInt64(FileHasher.chunkSize))
+        try handle.write(contentsOf: Data([2]))
+        try handle.close()
+        // Simulate a filesystem whose metadata cannot distinguish the edit.
+        item.fileContentIdentifier = try FileMetadataReader.read(url: url).fileContentIdentifier
+    }
+
+    func testMissingKeeperBlocksMove() throws {
+        try assertBlockedAfterScan { keep, _, _ in
+            try FileManager.default.removeItem(at: keep)
+        }
+    }
+
+    func testChangedKeeperMiddleBlocksMove() throws {
+        try assertBlockedAfterScan { keep, _, plan in
+            try changeMiddle(keep, item: &plan.kept[0])
+        }
+    }
+
+    func testChangedPendingMiddleBlocksMove() throws {
+        try assertBlockedAfterScan { _, extra, plan in
+            try changeMiddle(extra, item: &plan.pending[0])
+        }
+    }
+
+    func testPendingCannotBeItsOwnKeeper() throws {
+        try assertBlockedAfterScan { _, _, plan in
+            plan.kept = plan.pending
+        }
+    }
+
+    func testSymlinkToPendingCannotServeAsKeeper() throws {
+        try assertBlockedAfterScan { keep, extra, _ in
+            try FileManager.default.removeItem(at: keep)
+            try FileManager.default.createSymbolicLink(at: keep, withDestinationURL: extra)
+        }
+    }
+
     func testMovesIndependentDuplicateAndKeepsFirstPath() throws {
         let dir = try TestSupport.makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }

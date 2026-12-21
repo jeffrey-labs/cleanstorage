@@ -21,6 +21,8 @@ final class TrashPlannerTests: XCTestCase {
         let plan = TrashPlanner.plan(groups: [group], records: records)
         XCTAssertEqual(plan.kept.map(\.path), ["/tmp/a.txt"])
         XCTAssertEqual(plan.pending.map(\.path), ["/tmp/b.txt"])
+        XCTAssertEqual(plan.kept.first?.sha256, group.sha256)
+        XCTAssertEqual(plan.pending.first?.sha256, group.sha256)
         XCTAssertTrue(plan.skipped.isEmpty)
         XCTAssertEqual(plan.reclaimableBytes, 4096)
     }
