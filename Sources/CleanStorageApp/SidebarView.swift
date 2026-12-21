@@ -1,0 +1,122 @@
+import CleanStorageUI
+import SwiftUI
+
+struct SidebarView: View {
+    @Bindable var session: CleanStorageSession
+    @Binding var section: SidebarSection
+    var chooseFolder: () -> Void
+
+    var body: some View {
+        List(selection: $section) {
+            Section("扫描位置") {
+                if let path = session.selectedPath {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(URL(fileURLWithPath: path).lastPathComponent)
+                            .font(.headline)
+                        Text(path)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                            .lineLimit(3)
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    Button("选择文件夹", action: chooseFolder)
+                }
+            }
+
+            Section("结果") {
+                ForEach(SidebarSection.allCases) { item in
+                    Label {
+                        HStack {
+                            Text(item.title)
+                            Spacer()
+                            Text(countText(for: item))
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    } icon: {
+                        Image(systemName: item.systemImage)
+                    }
+                    .tag(item)
+                }
+            }
+
+            if let result = session.snapshot?.result {
+                Section("统计") {
+                    StatRow(title: "已扫描文件", value: "\(result.scannedFileCount)")
+                    StatRow(title: "重复组", value: "\(result.groups.count)")
+                    StatRow(title: "可释放空间", value: ByteFormat.string(result.reclaimableBytes))
+                    if let pending = session.plan?.pending.count {
+                        StatRow(title: "待移到废纸篓", value: "\(pending)")
+                    }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 340)
+        .safeAreaInset(edge: .bottom) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("多余副本只会移到废纸篓，不会直接删除。")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+        }
+    }
+
+    private func countText(for section: SidebarSection) -> String {
+        guard let result = session.snapshot?.result else {
+            return "—"
+        }
+        switch section {
+        case .duplicates:
+            return "\(session.resultFiles.count)"
+        case .analysis:
+            return "\(result.scannedFileCount)"
+        case .skipped:
+            return "\(result.skipped.count + (session.plan?.skipped.count ?? 0))"
+        case .dataless:
+            return "\(result.dataless.count)"
+        }
+    }
+
+    private var statusText: String {
+        switch session.phase {
+        case .idle:
+            return session.selectedPath == nil ? "先选择文件夹，再开始扫描。" : "已选择文件夹，可以开始扫描。"
+        case .scanning:
+            if let progress = session.scanProgress {
+                return DisplayText.scanStage(progress.stage)
+            }
+            return "正在扫描，请稍候…"
+        case .results:
+            return "扫描完成。勾选要移走的重复副本，确认后移到废纸篓。"
+        case .confirmingTrash:
+            return "请确认将要移到废纸篓的文件。"
+        case .moving:
+            return "正在移到废纸篓…"
+        case .finished:
+            return "处理完成。文件可从废纸篓恢复。"
+        }
+    }
+}
+
+private struct StatRow: View {
+    var title: String
+    var value: String
+
+    var body: some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(value)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+    }
+}

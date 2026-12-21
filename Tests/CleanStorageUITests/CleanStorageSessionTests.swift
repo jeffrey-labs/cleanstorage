@@ -1,0 +1,550 @@
+import CleanStorageCore
+import XCTest
+@testable import CleanStorageUI
+
+@MainActor
+final class CleanStorageSessionTests: XCTestCase {
+    func testStartsIdleWithoutSelection() {
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .empty),
+            trasher: FakeTrasher()
+        )
+
+        XCTAssertNil(session.selectedPath)
+        XCTAssertEqual(session.phase, .idle)
+        XCTAssertFalse(session.canScan)
+        XCTAssertFalse(session.canTrash)
+        XCTAssertNil(session.snapshot)
+    }
+
+    func testSelectingPathEnablesScan() {
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .empty),
+            trasher: FakeTrasher()
+        )
+
+        session.selectPath("/tmp/docs")
+
+        XCTAssertEqual(session.selectedPath, "/tmp/docs")
+        XCTAssertTrue(session.canScan)
+        XCTAssertEqual(session.phase, .idle)
+    }
+
+    func testScanPublishesGroupsAndTrashPlan() async {
+        let snapshot = ScanSnapshot.duplicates
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: snapshot),
+            trasher: FakeTrasher()
+        )
+        session.selectPath("/tmp/docs")
+
+        await session.scan()
+
+        XCTAssertEqual(session.phase, .results)
+        XCTAssertEqual(session.snapshot, snapshot)
+        XCTAssertEqual(session.plan?.pending.map(\.path), ["/tmp/docs/b.txt"])
+        XCTAssertEqual(session.plan?.kept.map(\.path), ["/tmp/docs/a.txt"])
+        XCTAssertTrue(session.canTrash)
+        XCTAssertEqual(session.role(for: "/tmp/docs/a.txt"), .keep)
+        XCTAssertEqual(session.role(for: "/tmp/docs/b.txt"), .trash)
+        XCTAssertNil(session.errorMessage)
+    }
+
+    func testScanFailureShowsErrorAndKeepsIdleResultsEmpty() async {
+        let session = CleanStorageSession(
+            scanner: FakeScanner(error: ScanFailure.pathNotFound("/missing")),
+            trasher: FakeTrasher()
+        )
+        session.selectPath("/missing")
+
+        await session.scan()
+
+        XCTAssertEqual(session.phase, .idle)
+        XCTAssertNil(session.snapshot)
+        XCTAssertEqual(session.errorMessage, "路径不存在：/missing")
+        XCTAssertFalse(session.canTrash)
+    }
+
+    func testCancelScanReturnsToIdle() async {
+        let scanner = FakeScanner(snapshot: .duplicates, delayNanoseconds: 300_000_000)
+        let session = CleanStorageSession(scanner: scanner, trasher: FakeTrasher())
+        session.selectPath("/tmp/docs")
+
+        let scanTask = Task { await session.scan() }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        session.cancelScan()
+        await scanTask.value
+
+        XCTAssertEqual(session.phase, .idle)
+        XCTAssertNil(session.snapshot)
+        XCTAssertEqual(session.errorMessage, "扫描已取消")
+    }
+
+    func testTrashPreviewRequiresPendingFiles() async {
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .empty),
+            trasher: FakeTrasher()
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+
+        session.beginTrashPreview()
+
+        XCTAssertEqual(session.phase, .results)
+        XCTAssertEqual(session.errorMessage, "没有需要移到废纸篓的重复文件")
+    }
+
+    func testConfirmTrashMovesPendingFiles() async {
+        let trasher = FakeTrasher()
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .duplicates),
+            trasher: trasher
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+        session.beginTrashPreview()
+
+        XCTAssertEqual(session.phase, .confirmingTrash)
+
+        await session.confirmTrash()
+
+        XCTAssertEqual(trasher.appliedPlans.count, 1)
+        XCTAssertEqual(trasher.appliedPlans[0].pending.map(\.path), ["/tmp/docs/b.txt"])
+        XCTAssertEqual(session.applyResult?.moved.map(\.path), ["/tmp/docs/b.txt"])
+        XCTAssertEqual(session.phase, .results)
+        XCTAssertEqual(session.snapshot, .duplicates)
+    }
+
+    func testCancelTrashPreviewReturnsToResults() async {
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .duplicates),
+            trasher: FakeTrasher()
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+        session.beginTrashPreview()
+
+        session.cancelTrashPreview()
+
+        XCTAssertEqual(session.phase, .results)
+        XCTAssertNil(session.applyResult)
+    }
+
+    func testScanPublishesProgressWhileScanning() async {
+        let scanner = FakeScanner(
+            snapshot: .duplicates,
+            delayNanoseconds: 250_000_000,
+            progressEvents: [
+                ScanProgress(
+                    stage: .enumerating,
+                    processedCount: 1,
+                    totalCount: 0,
+                    discoveredFileCount: 1,
+                    currentPath: "/tmp/docs/a.txt"
+                ),
+                ScanProgress(
+                    stage: .analyzingContent,
+                    processedCount: 1,
+                    totalCount: 2,
+                    discoveredFileCount: 2,
+                    currentPath: "/tmp/docs/b.txt"
+                )
+            ]
+        )
+        let session = CleanStorageSession(scanner: scanner, trasher: FakeTrasher())
+        session.selectPath("/tmp/docs")
+
+        let scanTask = Task { await session.scan() }
+        try? await Task.sleep(nanoseconds: 80_000_000)
+
+        XCTAssertEqual(session.phase, .scanning)
+        XCTAssertEqual(session.scanProgress?.stage, .analyzingContent)
+        XCTAssertEqual(session.scanProgress?.currentPath, "/tmp/docs/b.txt")
+        XCTAssertEqual(session.scanProgress?.processedCount, 1)
+        XCTAssertEqual(session.scanProgress?.totalCount, 2)
+
+        await scanTask.value
+        XCTAssertEqual(session.phase, .results)
+        XCTAssertNil(session.scanProgress)
+    }
+
+    func testScanBuildsFileContentAnalysis() async {
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .duplicates),
+            trasher: FakeTrasher()
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+
+        XCTAssertEqual(session.contentSummary.first { $0.kind == .document }?.fileCount, 2)
+        XCTAssertEqual(session.contentSummary.first { $0.kind == .document }?.totalBytes, 8)
+
+        session.selectFile("/tmp/docs/a.txt")
+        XCTAssertEqual(session.selectedFilePath, "/tmp/docs/a.txt")
+        XCTAssertEqual(session.selectedFileAnalysis?.path, "/tmp/docs/a.txt")
+        XCTAssertEqual(session.selectedFileAnalysis?.kind, .document)
+    }
+
+    func testScanPublishesFlatResultFilesAndSelectsDuplicateExtras() async {
+        let snapshot = ScanSnapshot.duplicatesWithUnique
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: snapshot),
+            trasher: FakeTrasher()
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+
+        XCTAssertEqual(
+            session.resultFiles.map(\.path),
+            ["/tmp/docs/a.txt", "/tmp/docs/b.txt", "/tmp/docs/unique.txt"]
+        )
+        XCTAssertFalse(session.isSelectedForTrash("/tmp/docs/a.txt"))
+        XCTAssertTrue(session.isSelectedForTrash("/tmp/docs/b.txt"))
+        XCTAssertFalse(session.isSelectedForTrash("/tmp/docs/unique.txt"))
+        XCTAssertEqual(session.plan?.pending.map(\.path), ["/tmp/docs/b.txt"])
+        XCTAssertEqual(session.plan?.kept.map(\.path), ["/tmp/docs/a.txt"])
+        XCTAssertTrue(session.canTrash)
+    }
+
+    func testUncheckingDuplicateExtraRemovesItFromPendingTrash() async {
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .duplicates),
+            trasher: FakeTrasher()
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+
+        session.setTrashSelection("/tmp/docs/b.txt", selected: false)
+
+        XCTAssertFalse(session.isSelectedForTrash("/tmp/docs/b.txt"))
+        XCTAssertEqual(session.plan?.pending.map(\.path), [])
+        XCTAssertEqual(Set(session.plan?.kept.map(\.path) ?? []), ["/tmp/docs/a.txt", "/tmp/docs/b.txt"])
+        XCTAssertEqual(session.plan?.reclaimableBytes, 0)
+        XCTAssertFalse(session.canTrash)
+        XCTAssertEqual(session.role(for: "/tmp/docs/b.txt"), .keep)
+    }
+
+    func testCheckingDuplicateExtraAddsItBackToPendingTrash() async {
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .duplicates),
+            trasher: FakeTrasher()
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+        session.setTrashSelection("/tmp/docs/b.txt", selected: false)
+
+        session.setTrashSelection("/tmp/docs/b.txt", selected: true)
+
+        XCTAssertTrue(session.isSelectedForTrash("/tmp/docs/b.txt"))
+        XCTAssertEqual(session.plan?.pending.map(\.path), ["/tmp/docs/b.txt"])
+        XCTAssertEqual(session.plan?.kept.map(\.path), ["/tmp/docs/a.txt"])
+        XCTAssertEqual(session.plan?.reclaimableBytes, 4096)
+        XCTAssertTrue(session.canTrash)
+        XCTAssertEqual(session.role(for: "/tmp/docs/b.txt"), .trash)
+    }
+
+    func testCannotSelectUniqueOrProtectedFilesForTrash() async {
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .duplicatesWithProtectedAndUnique),
+            trasher: FakeTrasher()
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+
+        session.setTrashSelection("/tmp/docs/unique.txt", selected: true)
+        session.setTrashSelection("/usr/bin/cleanstorage-dup.txt", selected: true)
+
+        XCTAssertFalse(session.isSelectedForTrash("/tmp/docs/unique.txt"))
+        XCTAssertFalse(session.isSelectedForTrash("/usr/bin/cleanstorage-dup.txt"))
+        XCTAssertFalse(session.canSelectForTrash("/tmp/docs/unique.txt"))
+        XCTAssertFalse(session.canSelectForTrash("/usr/bin/cleanstorage-dup.txt"))
+        XCTAssertEqual(session.plan?.pending.map(\.path), ["/tmp/docs/b.txt"])
+        XCTAssertEqual(session.plan?.skipped.map(\.path), ["/usr/bin/cleanstorage-dup.txt"])
+        XCTAssertEqual(session.role(for: "/usr/bin/cleanstorage-dup.txt"), .skipped)
+    }
+
+    func testCannotTrashTheLastRemainingCopyInADuplicateGroup() async {
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .threeCopies),
+            trasher: FakeTrasher()
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+
+        XCTAssertEqual(session.plan?.pending.map(\.path), ["/tmp/docs/b.txt", "/tmp/docs/c.txt"])
+        XCTAssertFalse(session.isSelectedForTrash("/tmp/docs/a.txt"))
+
+        session.setTrashSelection("/tmp/docs/a.txt", selected: true)
+
+        XCTAssertFalse(session.isSelectedForTrash("/tmp/docs/a.txt"))
+        XCTAssertEqual(session.plan?.pending.map(\.path), ["/tmp/docs/b.txt", "/tmp/docs/c.txt"])
+        XCTAssertFalse(session.canSelectForTrash("/tmp/docs/a.txt"))
+    }
+
+    func testCheckingKeptCopyIsAllowedWhenAnotherCopyStays() async {
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .duplicates),
+            trasher: FakeTrasher()
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+        session.setTrashSelection("/tmp/docs/b.txt", selected: false)
+
+        session.setTrashSelection("/tmp/docs/a.txt", selected: true)
+
+        XCTAssertTrue(session.isSelectedForTrash("/tmp/docs/a.txt"))
+        XCTAssertFalse(session.isSelectedForTrash("/tmp/docs/b.txt"))
+        XCTAssertEqual(session.plan?.pending.map(\.path), ["/tmp/docs/a.txt"])
+        XCTAssertEqual(session.plan?.kept.map(\.path), ["/tmp/docs/b.txt"])
+        XCTAssertTrue(session.canTrash)
+    }
+
+    func testConfirmTrashUsesCheckboxSelection() async {
+        let trasher = FakeTrasher()
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .threeCopies),
+            trasher: trasher
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+        session.setTrashSelection("/tmp/docs/c.txt", selected: false)
+        session.beginTrashPreview()
+
+        await session.confirmTrash()
+
+        XCTAssertEqual(trasher.appliedPlans.count, 1)
+        XCTAssertEqual(trasher.appliedPlans[0].pending.map(\.path), ["/tmp/docs/b.txt"])
+        XCTAssertEqual(session.applyResult?.moved.map(\.path), ["/tmp/docs/b.txt"])
+    }
+
+    func testLiveScannerFindsDuplicatesInTempDirectory() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cleanstorage-ui-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("same-body".utf8).write(to: dir.appendingPathComponent("a.txt"))
+        try Data("same-body".utf8).write(to: dir.appendingPathComponent("b.txt"))
+
+        let session = CleanStorageSession()
+        session.selectPath(dir.path)
+        await session.scan()
+
+        XCTAssertEqual(session.phase, .results)
+        XCTAssertEqual(session.snapshot?.result.groups.count, 1)
+        XCTAssertEqual(session.plan?.pending.count, 1)
+        XCTAssertGreaterThan(session.snapshot?.result.reclaimableBytes ?? 0, 0)
+    }
+}
+
+private struct FakeScanner: DuplicateScanning {
+    var snapshot: ScanSnapshot = .empty
+    var error: Error?
+    var delayNanoseconds: UInt64 = 0
+    var progressEvents: [ScanProgress] = []
+
+    func scan(path: String, cancellation: ScanCancellation) throws -> ScanSnapshot {
+        try scan(path: path, cancellation: cancellation, progress: nil)
+    }
+
+    func scan(
+        path: String,
+        cancellation: ScanCancellation,
+        progress: (@Sendable (ScanProgress) -> Void)?
+    ) throws -> ScanSnapshot {
+        for event in progressEvents {
+            progress?(event)
+            if delayNanoseconds > 0 {
+                Thread.sleep(forTimeInterval: 0.04)
+            }
+        }
+        if delayNanoseconds > 0 {
+            let deadline = DispatchTime.now() + .nanoseconds(Int(delayNanoseconds))
+            while DispatchTime.now() < deadline {
+                try cancellation.throwIfCancelled()
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+        try cancellation.throwIfCancelled()
+        if let error {
+            throw error
+        }
+        return snapshot
+    }
+}
+
+private final class FakeTrasher: DuplicateTrashing, @unchecked Sendable {
+    var appliedPlans: [TrashPlan] = []
+
+    func apply(_ plan: TrashPlan, cancellation: ScanCancellation) -> TrashApplyResult {
+        appliedPlans.append(plan)
+        return TrashApplyResult(moved: plan.pending, failed: [])
+    }
+}
+
+private extension ScanSnapshot {
+    static let empty = ScanSnapshot(
+        result: ScanResult(
+            groups: [],
+            skipped: [],
+            dataless: [],
+            reclaimableBytes: 0,
+            scannedFileCount: 0
+        ),
+        records: []
+    )
+
+    static let duplicates = ScanSnapshot(
+        result: ScanResult(
+            groups: [
+                DuplicateGroup(
+                    sha256: "abc",
+                    logicalSize: 4,
+                    reclaimableBytes: 4096,
+                    files: [
+                        DuplicateFile(path: "/tmp/docs/a.txt", logicalSize: 4, allocatedSize: 4096),
+                        DuplicateFile(path: "/tmp/docs/b.txt", logicalSize: 4, allocatedSize: 4096)
+                    ],
+                    cloneDetectionUnavailable: false
+                )
+            ],
+            skipped: [],
+            dataless: [],
+            reclaimableBytes: 4096,
+            scannedFileCount: 2
+        ),
+        records: [
+            FileRecord(
+                path: "/tmp/docs/a.txt",
+                logicalSize: 4,
+                allocatedSize: 4096,
+                volumeIdentifier: "vol",
+                fileResourceIdentifier: "1",
+                linkCount: 1,
+                fileContentIdentifier: 10
+            ),
+            FileRecord(
+                path: "/tmp/docs/b.txt",
+                logicalSize: 4,
+                allocatedSize: 4096,
+                volumeIdentifier: "vol",
+                fileResourceIdentifier: "2",
+                linkCount: 1,
+                fileContentIdentifier: 20
+            )
+        ]
+    )
+
+    static let duplicatesWithUnique = ScanSnapshot(
+        result: ScanResult(
+            groups: duplicates.result.groups,
+            skipped: [],
+            dataless: [],
+            reclaimableBytes: 4096,
+            scannedFileCount: 3
+        ),
+        records: duplicates.records + [
+            FileRecord(
+                path: "/tmp/docs/unique.txt",
+                logicalSize: 6,
+                allocatedSize: 4096,
+                volumeIdentifier: "vol",
+                fileResourceIdentifier: "3",
+                linkCount: 1,
+                fileContentIdentifier: 30
+            )
+        ]
+    )
+
+    static let duplicatesWithProtectedAndUnique = ScanSnapshot(
+        result: ScanResult(
+            groups: [
+                DuplicateGroup(
+                    sha256: "abc",
+                    logicalSize: 4,
+                    reclaimableBytes: 4096,
+                    files: [
+                        DuplicateFile(path: "/tmp/docs/a.txt", logicalSize: 4, allocatedSize: 4096),
+                        DuplicateFile(path: "/tmp/docs/b.txt", logicalSize: 4, allocatedSize: 4096),
+                        DuplicateFile(path: "/usr/bin/cleanstorage-dup.txt", logicalSize: 4, allocatedSize: 4096)
+                    ],
+                    cloneDetectionUnavailable: false
+                )
+            ],
+            skipped: [],
+            dataless: [],
+            reclaimableBytes: 4096,
+            scannedFileCount: 4
+        ),
+        records: duplicates.records + [
+            FileRecord(
+                path: "/tmp/docs/unique.txt",
+                logicalSize: 6,
+                allocatedSize: 4096,
+                volumeIdentifier: "vol",
+                fileResourceIdentifier: "3",
+                linkCount: 1,
+                fileContentIdentifier: 30
+            ),
+            FileRecord(
+                path: "/usr/bin/cleanstorage-dup.txt",
+                logicalSize: 4,
+                allocatedSize: 4096,
+                volumeIdentifier: "vol",
+                fileResourceIdentifier: "9",
+                linkCount: 1,
+                fileContentIdentifier: 90
+            )
+        ]
+    )
+
+    static let threeCopies = ScanSnapshot(
+        result: ScanResult(
+            groups: [
+                DuplicateGroup(
+                    sha256: "abc",
+                    logicalSize: 4,
+                    reclaimableBytes: 8192,
+                    files: [
+                        DuplicateFile(path: "/tmp/docs/a.txt", logicalSize: 4, allocatedSize: 4096),
+                        DuplicateFile(path: "/tmp/docs/b.txt", logicalSize: 4, allocatedSize: 4096),
+                        DuplicateFile(path: "/tmp/docs/c.txt", logicalSize: 4, allocatedSize: 4096)
+                    ],
+                    cloneDetectionUnavailable: false
+                )
+            ],
+            skipped: [],
+            dataless: [],
+            reclaimableBytes: 8192,
+            scannedFileCount: 3
+        ),
+        records: [
+            FileRecord(
+                path: "/tmp/docs/a.txt",
+                logicalSize: 4,
+                allocatedSize: 4096,
+                volumeIdentifier: "vol",
+                fileResourceIdentifier: "1",
+                linkCount: 1,
+                fileContentIdentifier: 10
+            ),
+            FileRecord(
+                path: "/tmp/docs/b.txt",
+                logicalSize: 4,
+                allocatedSize: 4096,
+                volumeIdentifier: "vol",
+                fileResourceIdentifier: "2",
+                linkCount: 1,
+                fileContentIdentifier: 20
+            ),
+            FileRecord(
+                path: "/tmp/docs/c.txt",
+                logicalSize: 4,
+                allocatedSize: 4096,
+                volumeIdentifier: "vol",
+                fileResourceIdentifier: "3",
+                linkCount: 1,
+                fileContentIdentifier: 30
+            )
+        ]
+    )
+}
