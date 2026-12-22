@@ -156,10 +156,18 @@ private struct ResultBanner: View {
             Image(systemName: result.failed.isEmpty ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
                 .foregroundStyle(result.failed.isEmpty ? .green : .orange)
             VStack(alignment: .leading, spacing: 2) {
-                Text("已移到废纸篓 \(result.moved.count) 个文件")
+                Text(
+                    result.mode == .permanentDelete
+                        ? "已直接删除 \(result.moved.count) 个文件"
+                        : "已移到回收站 ♻️ \(result.moved.count) 个文件"
+                )
                     .font(.headline)
                 if !result.failed.isEmpty {
-                    Text("\(result.failed.count) 个文件未能移动，仍留在原处。")
+                    Text(
+                        result.mode == .permanentDelete
+                            ? "\(result.failed.count) 个文件未能删除，仍留在原处。"
+                            : "\(result.failed.count) 个文件未能移动，仍留在原处。"
+                    )
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -172,8 +180,15 @@ private struct ResultBanner: View {
     }
 }
 
+private struct PendingSingleFileRemoval: Identifiable {
+    let id = UUID()
+    let path: String
+    let mode: RemovalMode
+}
+
 private struct ScanResultFileList: View {
     @Bindable var session: CleanStorageSession
+    @State private var pendingRemoval: PendingSingleFileRemoval?
 
     var body: some View {
         let allFiles = session.resultFiles
@@ -187,33 +202,33 @@ private struct ScanResultFileList: View {
         } else {
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 0) {
-                    if session.contentSummary.count > 1 || session.activeResultKindFilter != nil {
-                        ResultKindFilterBar(session: session)
-                        Divider()
-                    }
+                    ResultKindFilterBar(session: session)
+                    Divider()
 
-                    if session.snapshot?.result.groups.isEmpty == true {
-                        Text("没有发现内容完全相同的文件。勾选框仅用于选择要移到废纸篓的重复副本。")
+                    HStack(spacing: 12) {
+                        if session.snapshot?.result.groups.isEmpty == true {
+                            Label(
+                                "显示 \(files.count)/\(allFiles.count) 个文件 · 未发现重复文件",
+                                systemImage: "doc.text.magnifyingglass"
+                            )
                             .font(.callout)
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                        Divider()
-                    } else {
-                        HStack(spacing: 12) {
+                        } else {
                             Label(
-                                "发现 \(session.snapshot?.result.groups.count ?? 0) 组共 \(session.duplicateFileCount) 个重复文件，已选中 \(session.visibleSelectedTrashCount)/\(session.visibleSelectableTrashCount) 个重复副本（每组保留 1 份）",
+                                "显示 \(files.count)/\(allFiles.count) 个文件 · 筛选出 \(session.visibleDuplicateGroupCount) 组共 \(session.visibleDuplicateFileCount) 个重复文件（已选 \(session.visibleSelectedTrashCount)/\(session.visibleSelectableTrashCount) 个副本）",
                                 systemImage: "checklist"
                             )
                             .font(.callout)
                             .foregroundStyle(.secondary)
+                        }
 
-                            Spacer()
+                        Spacer()
 
-                            Toggle("仅看重复", isOn: showDuplicatesOnlyBinding)
-                                .toggleStyle(.checkbox)
-                                .controlSize(.small)
+                        Toggle("仅看重复文件", isOn: showDuplicatesOnlyBinding)
+                            .toggleStyle(.checkbox)
+                            .controlSize(.small)
 
+                        if session.snapshot?.result.groups.isEmpty == false {
                             Button {
                                 session.toggleSelectAllVisible()
                             } label: {
@@ -233,38 +248,123 @@ private struct ScanResultFileList: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(session.isBusy || session.visibleSelectedTrashCount == 0)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
-                        Divider()
-                    }
 
-                    List(files, id: \.path) { file in
-                        FileRow(
-                            path: file.path,
-                            kindText: DisplayText.fileKind(file.kind),
-                            sizeText: ByteFormat.string(file.allocatedSize),
-                            role: session.role(for: file.path),
-                            duplicateGroupNumber: session.duplicateGroupNumber(for: file.path),
-                            isSelected: session.selectedFilePath == file.path,
-                            isChecked: session.isSelectedForTrash(file.path),
-                            canToggle: session.canSelectForTrash(file.path),
-                            onToggle: { selected in
-                                session.setTrashSelection(file.path, selected: selected)
-                            },
-                            onSelect: {
-                                session.selectFile(file.path)
+                            Button("♻️ 移到回收站") {
+                                session.beginTrashPreview(mode: .trash)
                             }
-                        )
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                            .disabled(!session.canTrash)
+
+                            Button("直接删除", role: .destructive) {
+                                session.beginTrashPreview(mode: .permanentDelete)
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(.red)
+                            .controlSize(.small)
+                            .disabled(!session.canTrash)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    Divider()
+
+                    if files.isEmpty {
+                        ContentUnavailableView {
+                            Label("当前筛选条件下没有匹配文件", systemImage: "line.3.horizontal.decrease.circle")
+                        } description: {
+                            Text(
+                                session.includedResultKinds.isEmpty
+                                    ? "请勾选至少一种文件类型以查看扫描结果。"
+                                    : (session.showDuplicatesOnly
+                                        ? "当前勾选的文件类型下没有重复文件，可取消勾选「仅看重复文件」或勾选更多类型。"
+                                        : "尝试勾选更多文件类型。")
+                            )
+                        } actions: {
+                            Button("重置筛选") {
+                                session.resetResultFilters()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        List(files, id: \.path) { file in
+                            FileRow(
+                                path: file.path,
+                                kindText: DisplayText.fileKind(file.kind),
+                                sizeText: ByteFormat.string(file.allocatedSize),
+                                role: session.role(for: file.path),
+                                duplicateGroupNumber: session.duplicateGroupNumber(for: file.path),
+                                isSelected: session.selectedFilePath == file.path,
+                                isChecked: session.isSelectedForTrash(file.path),
+                                canToggle: session.canSelectForTrash(file.path),
+                                canRemove: session.canRemoveSingleFile(file.path),
+                                onToggle: { selected in
+                                    session.setTrashSelection(file.path, selected: selected)
+                                },
+                                onSelect: {
+                                    session.selectFile(file.path)
+                                },
+                                onTrash: {
+                                    pendingRemoval = PendingSingleFileRemoval(path: file.path, mode: .trash)
+                                },
+                                onDelete: {
+                                    pendingRemoval = PendingSingleFileRemoval(path: file.path, mode: .permanentDelete)
+                                }
+                            )
+                        }
                     }
                 }
                 Divider()
-                FileContentPreviewPane(analysis: session.selectedFileAnalysis)
+                FileContentPreviewPane(
+                    analysis: session.selectedFileAnalysis,
+                    canRemove: session.selectedFileAnalysis.map { session.canRemoveSingleFile($0.path) } ?? false,
+                    onTrash: {
+                        if let path = session.selectedFileAnalysis?.path {
+                            pendingRemoval = PendingSingleFileRemoval(path: path, mode: .trash)
+                        }
+                    },
+                    onDelete: {
+                        if let path = session.selectedFileAnalysis?.path {
+                            pendingRemoval = PendingSingleFileRemoval(path: path, mode: .permanentDelete)
+                        }
+                    }
+                )
                     .frame(minWidth: 280, idealWidth: 340, maxWidth: 420)
             }
             .onAppear {
                 if session.selectedFilePath == nil, let first = files.first?.path {
                     session.selectFile(first)
+                }
+            }
+            .alert(
+                pendingRemoval?.mode == .permanentDelete ? "确认直接删除文件？" : "确认移到回收站 ♻️？",
+                isPresented: Binding(
+                    get: { pendingRemoval != nil },
+                    set: { if !$0 { pendingRemoval = nil } }
+                ),
+                presenting: pendingRemoval
+            ) { target in
+                Button("取消", role: .cancel) {
+                    pendingRemoval = nil
+                }
+                if target.mode == .permanentDelete {
+                    Button("确认直接删除", role: .destructive) {
+                        pendingRemoval = nil
+                        Task { await session.removeSingleFile(at: target.path, mode: .permanentDelete) }
+                    }
+                } else {
+                    Button("♻️ 移到回收站") {
+                        pendingRemoval = nil
+                        Task { await session.removeSingleFile(at: target.path, mode: .trash) }
+                    }
+                }
+            } message: { target in
+                if target.mode == .permanentDelete {
+                    Text("将永久删除「\(URL(fileURLWithPath: target.path).lastPathComponent)」，此操作不可撤销！\n\(target.path)")
+                } else {
+                    Text("将把「\(URL(fileURLWithPath: target.path).lastPathComponent)」移到回收站，之后可从废纸篓恢复。\n\(target.path)")
                 }
             }
         }
@@ -283,65 +383,69 @@ private struct ResultKindFilterBar: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                KindFilterChip(
-                    title: "全部",
-                    count: session.resultFiles.count,
-                    systemImage: "square.grid.2x2",
-                    isSelected: session.activeResultKindFilter == nil
-                ) {
-                    session.setResultKindFilter(nil)
-                }
+            HStack(spacing: 10) {
+                Label("类型筛选", systemImage: "line.3.horizontal.decrease.circle")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
 
                 ForEach(session.contentSummary, id: \.kind) { item in
-                    KindFilterChip(
-                        title: DisplayText.fileKind(item.kind),
-                        count: item.fileCount,
-                        systemImage: DisplayText.fileKindIcon(item.kind),
-                        isSelected: session.activeResultKindFilter == item.kind
-                    ) {
-                        session.setResultKindFilter(
-                            session.activeResultKindFilter == item.kind ? nil : item.kind
+                    let isIncluded = session.isResultKindIncluded(item.kind)
+                    let dupCount = session.duplicateCount(for: item.kind)
+                    Toggle(
+                        isOn: Binding(
+                            get: { session.isResultKindIncluded(item.kind) },
+                            set: { session.setResultKind(item.kind, included: $0) }
                         )
+                    ) {
+                        HStack(spacing: 4) {
+                            Image(systemName: DisplayText.fileKindIcon(item.kind))
+                                .font(.caption)
+                            Text(DisplayText.fileKind(item.kind))
+                            Text("\(item.fileCount)")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                            if dupCount > 0 {
+                                Text("· \(dupCount) 重复")
+                                    .foregroundStyle(.orange)
+                                    .monospacedDigit()
+                            }
+                        }
+                        .font(.caption.weight(isIncluded ? .medium : .regular))
                     }
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        isIncluded ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: 6)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(isIncluded ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1)
+                    )
                 }
+
+                Divider()
+                    .frame(height: 16)
+
+                Button("全选类型") {
+                    session.includeAllResultKinds()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(session.isAllResultKindsIncluded)
+
+                Button("清空") {
+                    session.clearAllResultKinds()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(session.includedResultKinds.isEmpty)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
         }
-    }
-}
-
-private struct KindFilterChip: View {
-    var title: String
-    var count: Int
-    var systemImage: String
-    var isSelected: Bool
-    var action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Image(systemName: systemImage)
-                    .font(.caption)
-                Text(title)
-                Text("\(count)")
-                    .foregroundStyle(isSelected ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-                    .monospacedDigit()
-            }
-            .font(.caption.weight(isSelected ? .semibold : .regular))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1),
-                in: Capsule()
-            )
-            .overlay(
-                Capsule()
-                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
     }
 }
 
@@ -354,8 +458,11 @@ private struct FileRow: View {
     var isSelected: Bool = false
     var isChecked: Bool = false
     var canToggle: Bool = false
+    var canRemove: Bool = false
     var onToggle: (Bool) -> Void = { _ in }
     var onSelect: () -> Void = {}
+    var onTrash: () -> Void = {}
+    var onDelete: () -> Void = {}
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -413,6 +520,15 @@ private struct FileRow: View {
         .contextMenu {
             Button("在 Finder 中显示") {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+            }
+            if canRemove {
+                Divider()
+                Button("♻️ 移到回收站") {
+                    onTrash()
+                }
+                Button("直接删除", role: .destructive) {
+                    onDelete()
+                }
             }
         }
     }

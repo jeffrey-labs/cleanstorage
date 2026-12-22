@@ -47,12 +47,19 @@ public struct TrashPlan: Equatable, Sendable {
     }
 }
 
+public enum RemovalMode: String, Equatable, Codable, Sendable {
+    case trash
+    case permanentDelete
+}
+
 public struct TrashApplyResult: Equatable, Sendable {
     public var moved: [TrashItem]
     public var failed: [SkippedItem]
+    public var mode: RemovalMode
 
-    public init(moved: [TrashItem], failed: [SkippedItem]) {
+    public init(moved: [TrashItem], failed: [SkippedItem], mode: RemovalMode = .trash) {
         self.moved = moved
         self.failed = failed
+        self.mode = mode
     }
 }

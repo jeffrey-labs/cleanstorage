@@ -504,6 +504,107 @@ final class CleanStorageSessionTests: XCTestCase {
         session.selectAllDuplicateExtras()
         XCTAssertEqual(session.selectedTrashPaths, ["/tmp/docs/clone-b.jpg"])
     }
+
+    func testConfirmPermanentDeletePassesModeToTrasher() async {
+        let trasher = FakeTrasher()
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .duplicates),
+            trasher: trasher
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+
+        session.beginTrashPreview(mode: .permanentDelete)
+        XCTAssertEqual(session.phase, .confirmingTrash)
+        XCTAssertEqual(session.pendingRemovalMode, .permanentDelete)
+
+        await session.confirmTrash()
+
+        XCTAssertEqual(trasher.appliedModes, [.permanentDelete])
+        XCTAssertEqual(session.applyResult?.mode, .permanentDelete)
+        XCTAssertEqual(session.applyResult?.moved.map(\.path), ["/tmp/docs/b.txt"])
+    }
+
+    func testRemoveSingleFileSupportsTrashAndPermanentDelete() async {
+        let remover = FakeItemRemover()
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .duplicatesWithUnique),
+            trasher: FakeTrasher(),
+            itemRemover: remover
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+
+        XCTAssertTrue(session.canRemoveSingleFile("/tmp/docs/unique.txt"))
+        XCTAssertFalse(session.canRemoveSingleFile("/System/Library"))
+
+        await session.removeSingleFile(at: "/tmp/docs/unique.txt", mode: .permanentDelete)
+
+        XCTAssertEqual(remover.requests.count, 1)
+        XCTAssertEqual(remover.requests[0].path, "/tmp/docs/unique.txt")
+        XCTAssertEqual(remover.requests[0].mode, .permanentDelete)
+        XCTAssertEqual(session.applyResult?.mode, .permanentDelete)
+        XCTAssertEqual(session.applyResult?.moved.map(\.path), ["/tmp/docs/unique.txt"])
+    }
+
+    func testCheckboxResultKindFilterExcludesUncheckedTypesAndFindsDuplicates() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cleanstorage-multikind-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("same-img".utf8).write(to: dir.appendingPathComponent("a.png"))
+        try Data("same-img".utf8).write(to: dir.appendingPathComponent("b.png"))
+        try Data("same-vid".utf8).write(to: dir.appendingPathComponent("a.mp4"))
+        try Data("same-vid".utf8).write(to: dir.appendingPathComponent("b.mp4"))
+        try Data("unique-aud".utf8).write(to: dir.appendingPathComponent("solo.mp3"))
+        try Data("same-doc".utf8).write(to: dir.appendingPathComponent("a.txt"))
+        try Data("same-doc".utf8).write(to: dir.appendingPathComponent("b.txt"))
+
+        let session = CleanStorageSession()
+        session.selectPath(dir.path)
+        await session.scan()
+
+        // Initially all 7 scanned files and all 6 duplicates (3 groups) are visible.
+        XCTAssertEqual(session.filteredResultFiles.count, 7)
+        XCTAssertEqual(session.visibleDuplicateFileCount, 6)
+        XCTAssertEqual(session.visibleDuplicateGroupCount, 3)
+        XCTAssertEqual(session.duplicateCount(for: .image), 2)
+        XCTAssertEqual(session.duplicateCount(for: .video), 2)
+        XCTAssertEqual(session.duplicateCount(for: .document), 2)
+        XCTAssertEqual(session.duplicateCount(for: .audio), 0)
+
+        // Uncheck document type via checkbox -> filters out .txt files while keeping image + video + audio.
+        session.setResultKind(.document, included: false)
+        XCTAssertFalse(session.isResultKindIncluded(.document))
+        XCTAssertTrue(session.isResultKindIncluded(.image))
+        XCTAssertTrue(session.isResultKindIncluded(.video))
+        XCTAssertEqual(session.filteredResultFiles.count, 5)
+        XCTAssertFalse(session.filteredResultFiles.contains { $0.kind == .document })
+        XCTAssertEqual(session.visibleDuplicateFileCount, 4)
+        XCTAssertEqual(session.visibleDuplicateGroupCount, 2)
+        XCTAssertEqual(session.visibleSelectableTrashCount, 2)
+
+        // Combine with "仅看重复文件" -> only duplicate images & videos remain (excludes solo.mp3 and filtered-out .txt).
+        session.setShowDuplicatesOnly(true)
+        XCTAssertEqual(session.filteredResultFiles.count, 4)
+        XCTAssertTrue(session.filteredResultFiles.allSatisfy { session.isDuplicate($0.path) })
+        XCTAssertTrue(session.filteredResultFiles.allSatisfy { $0.kind == .image || $0.kind == .video })
+
+        // Uncheck video as well -> only duplicate images remain.
+        session.setResultKind(.video, included: false)
+        XCTAssertEqual(session.filteredResultFiles.count, 2)
+        XCTAssertTrue(session.filteredResultFiles.allSatisfy { $0.kind == .image })
+        XCTAssertEqual(session.visibleDuplicateGroupCount, 1)
+
+        // Clear all types -> empty filtered results; reset restores everything.
+        session.clearAllResultKinds()
+        XCTAssertTrue(session.filteredResultFiles.isEmpty)
+
+        session.resetResultFilters()
+        XCTAssertTrue(session.isAllResultKindsIncluded)
+        XCTAssertFalse(session.showDuplicatesOnly)
+        XCTAssertEqual(session.filteredResultFiles.count, 7)
+    }
 }
 
 private struct FakeScanner: DuplicateScanning {
@@ -544,10 +645,29 @@ private struct FakeScanner: DuplicateScanning {
 
 private final class FakeTrasher: DuplicateTrashing, @unchecked Sendable {
     var appliedPlans: [TrashPlan] = []
+    var appliedModes: [RemovalMode] = []
 
     func apply(_ plan: TrashPlan, cancellation: ScanCancellation) -> TrashApplyResult {
+        apply(plan, mode: .trash, cancellation: cancellation)
+    }
+
+    func apply(_ plan: TrashPlan, mode: RemovalMode, cancellation: ScanCancellation) -> TrashApplyResult {
         appliedPlans.append(plan)
-        return TrashApplyResult(moved: plan.pending, failed: [])
+        appliedModes.append(mode)
+        return TrashApplyResult(moved: plan.pending, failed: [], mode: mode)
+    }
+}
+
+private final class FakeItemRemover: ItemRemoving, @unchecked Sendable {
+    struct Request: Equatable {
+        let path: String
+        let mode: RemovalMode
+    }
+
+    var requests: [Request] = []
+
+    func remove(path: String, mode: RemovalMode) throws {
+        requests.append(Request(path: path, mode: mode))
     }
 }
 

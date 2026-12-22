@@ -91,6 +91,101 @@ final class FolderStorageSessionTests: XCTestCase {
         XCTAssertEqual(session.currentItems.map(\.path), ["/Users"])
         XCTAssertEqual(scanner.scannedPaths, ["/", "/Users/demo/deep"])
     }
+
+    func testRemoveFolderUpdatesCacheAndRespectsProtectedPaths() async {
+        let tempFolder = FolderStorageItem(
+            path: "/tmp/storage-demo/cache",
+            name: "cache",
+            allocatedBytes: 3_000_000_000,
+            logicalBytes: 3_000_000_000,
+            fileCount: 5,
+            subfolderCount: 1
+        )
+        let keepFolder = FolderStorageItem(
+            path: "/tmp/storage-demo/keep",
+            name: "keep",
+            allocatedBytes: 2_000_000_000,
+            logicalBytes: 2_000_000_000,
+            fileCount: 2,
+            subfolderCount: 0
+        )
+        let virtualFiles = FolderStorageItem(
+            path: "/tmp/storage-demo/.direct-files",
+            name: "直接文件",
+            allocatedBytes: 1_000_000_000,
+            logicalBytes: 1_000_000_000,
+            fileCount: 1,
+            subfolderCount: 0,
+            isDirectory: false
+        )
+        let protectedFolder = FolderStorageItem(
+            path: "/System",
+            name: "System",
+            allocatedBytes: 10_000_000_000,
+            logicalBytes: 10_000_000_000,
+            fileCount: 100,
+            subfolderCount: 10
+        )
+        let snapshot = FolderStorageSnapshot(
+            rootPath: "/tmp/storage-demo",
+            totalAllocatedBytes: 6_000_000_000,
+            totalLogicalBytes: 6_000_000_000,
+            totalFileCount: 8,
+            unreadableDirectoryCount: 0,
+            volumeInfo: nil,
+            retainedDepth: 2,
+            childrenByParent: [
+                "/tmp/storage-demo": [tempFolder, keepFolder, virtualFiles]
+            ]
+        )
+
+        let remover = RecordingItemRemover()
+        let session = FolderStorageSession(
+            scanner: RecordingFolderScanner(snapshots: ["/tmp/storage-demo": snapshot]),
+            remover: remover
+        )
+        await session.scan(path: "/tmp/storage-demo")
+
+        XCTAssertTrue(session.canRemove(tempFolder))
+        XCTAssertFalse(session.canRemove(virtualFiles))
+        XCTAssertFalse(session.canRemove(protectedFolder))
+
+        await session.removeItem(tempFolder, mode: .trash)
+        XCTAssertEqual(remover.recorded.count, 1)
+        XCTAssertEqual(remover.recorded[0].path, tempFolder.path)
+        XCTAssertEqual(remover.recorded[0].mode, .trash)
+        XCTAssertEqual(session.currentItems.map(\.path), [keepFolder.path, virtualFiles.path])
+        XCTAssertEqual(session.currentDirectoryTotalBytes, 3_000_000_000)
+        XCTAssertEqual(session.lastRemovalMessage, "已移到回收站 ♻️：cache")
+
+        await session.removeItem(keepFolder, mode: .permanentDelete)
+        XCTAssertEqual(remover.recorded.count, 2)
+        XCTAssertEqual(remover.recorded[1].mode, .permanentDelete)
+        XCTAssertEqual(session.currentItems.map(\.path), [virtualFiles.path])
+        XCTAssertEqual(session.lastRemovalMessage, "已直接删除：keep")
+    }
+}
+
+private final class RecordingItemRemover: ItemRemoving, @unchecked Sendable {
+    struct Entry {
+        let path: String
+        let mode: RemovalMode
+    }
+
+    private let lock = NSLock()
+    private var entries: [Entry] = []
+
+    var recorded: [Entry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
+    }
+
+    func remove(path: String, mode: RemovalMode) throws {
+        lock.lock()
+        entries.append(Entry(path: path, mode: mode))
+        lock.unlock()
+    }
 }
 
 private final class RecordingFolderScanner: FolderStorageScanning, @unchecked Sendable {

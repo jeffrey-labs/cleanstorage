@@ -12,15 +12,53 @@ public struct SystemFileTrasher: FileTrashing {
     }
 }
 
+public struct PermanentFileDeleter: FileTrashing {
+    public init() {}
+
+    public func trashItem(at path: String) throws {
+        try FileManager.default.removeItem(atPath: path)
+    }
+}
+
+public protocol ItemRemoving: Sendable {
+    func remove(path: String, mode: RemovalMode) throws
+}
+
+public struct LiveItemRemover: ItemRemoving {
+    public init() {}
+
+    public func remove(path: String, mode: RemovalMode) throws {
+        guard PathGuard.isRemovable(path) else {
+            throw ScanFailure.invalidInput("系统保护路径，禁止删除：\(path)")
+        }
+        guard FileManager.default.fileExists(atPath: path) else {
+            throw ScanFailure.pathNotFound(path)
+        }
+        switch mode {
+        case .trash:
+            try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
+        case .permanentDelete:
+            try FileManager.default.removeItem(atPath: path)
+        }
+    }
+}
+
 public struct TrashMover: Sendable {
     private let trasher: any FileTrashing
+    private let mode: RemovalMode
     private let cancellation: ScanCancellation
 
     public init(
-        trasher: any FileTrashing = SystemFileTrasher(),
+        trasher: (any FileTrashing)? = nil,
+        mode: RemovalMode = .trash,
         cancellation: ScanCancellation = ScanCancellation()
     ) {
-        self.trasher = trasher
+        if let trasher {
+            self.trasher = trasher
+        } else {
+            self.trasher = mode == .permanentDelete ? PermanentFileDeleter() : SystemFileTrasher()
+        }
+        self.mode = mode
         self.cancellation = cancellation
     }
 
@@ -67,12 +105,17 @@ public struct TrashMover: Sendable {
                     try trasher.trashItem(at: item.path)
                     moved.append(item)
                 } catch {
-                    failed.append(SkippedItem(path: item.path, reason: "trashFailed"))
+                    failed.append(
+                        SkippedItem(
+                            path: item.path,
+                            reason: mode == .permanentDelete ? "deleteFailed" : "trashFailed"
+                        )
+                    )
                 }
             }
         }
 
-        return TrashApplyResult(moved: moved, failed: failed)
+        return TrashApplyResult(moved: moved, failed: failed, mode: mode)
     }
 
     private enum Verification {

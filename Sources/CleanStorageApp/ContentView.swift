@@ -47,8 +47,13 @@ struct ContentView: View {
                     .keyboardShortcut("r", modifiers: [.command])
                 }
 
-                Button("移到废纸篓") {
-                    session.beginTrashPreview()
+                Button("♻️ 移到回收站") {
+                    session.beginTrashPreview(mode: .trash)
+                }
+                .disabled(!session.canTrash)
+
+                Button("直接删除", role: .destructive) {
+                    session.beginTrashPreview(mode: .permanentDelete)
                 }
                 .disabled(!session.canTrash)
             }

@@ -146,4 +146,38 @@ final class TrashMoverTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: a.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: b.path))
     }
+
+    func testPermanentDeleteRemovesDuplicateAndKeepsFirstPath() throws {
+        let dir = try TestSupport.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let keep = dir.appendingPathComponent("a.txt")
+        let extra = dir.appendingPathComponent("b.txt")
+        try TestSupport.write(keep, string: "same-bytes")
+        try TestSupport.write(extra, string: "same-bytes")
+
+        let snapshot = try ScanEngine().scanWithRecords(path: dir.path)
+        let plan = TrashPlanner.plan(groups: snapshot.result.groups, records: snapshot.records)
+        let result = TrashMover(mode: .permanentDelete).apply(plan)
+
+        XCTAssertEqual(result.mode, .permanentDelete)
+        XCTAssertEqual(result.moved.map(\.path), [extra.path])
+        XCTAssertTrue(result.failed.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: keep.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: extra.path))
+    }
+
+    func testLiveItemRemoverBlocksProtectedPathsAndDeletesRegularFile() throws {
+        let remover = LiveItemRemover()
+        XCTAssertThrowsError(try remover.remove(path: "/", mode: .permanentDelete))
+        XCTAssertThrowsError(try remover.remove(path: NSHomeDirectory(), mode: .trash))
+        XCTAssertThrowsError(try remover.remove(path: "/System", mode: .permanentDelete))
+
+        let dir = try TestSupport.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("delete-me.txt")
+        try TestSupport.write(file, string: "bye")
+
+        try remover.remove(path: file.path, mode: .permanentDelete)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
 }

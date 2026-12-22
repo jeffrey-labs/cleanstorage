@@ -50,7 +50,9 @@ public enum DisplayText {
         case "missing":
             return "文件已不存在"
         case "trashFailed":
-            return "移到废纸篓失败"
+            return "移到回收站失败"
+        case "deleteFailed":
+            return "直接删除失败"
         case "interrupted":
             return "操作已中断"
         default:

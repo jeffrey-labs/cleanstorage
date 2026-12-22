@@ -30,19 +30,26 @@ public final class FolderStorageSession {
     public private(set) var initialRootDirectories: [FolderStorageItem] = []
     public private(set) var volumeInfo: VolumeStorageInfo?
     public private(set) var isScanning: Bool = false
+    public private(set) var isRemoving: Bool = false
     public private(set) var progress: FolderScanProgress?
     public private(set) var errorMessage: String?
+    public private(set) var lastRemovalMessage: String?
     public var searchQuery: String = ""
 
     private let scanner: any FolderStorageScanning
+    private let remover: any ItemRemoving
     private var cancellation: ScanCancellation?
     private var didStartInitialScan = false
     private var cachedChildrenByParent: [String: [FolderStorageItem]] = [:]
     private var cachedTotalBytesByPath: [String: Int64] = [:]
     private var unscannedFallbackItems: [FolderStorageItem] = []
 
-    public init(scanner: any FolderStorageScanning = LiveFolderStorageScanner()) {
+    public init(
+        scanner: any FolderStorageScanning = LiveFolderStorageScanner(),
+        remover: any ItemRemoving = LiveItemRemover()
+    ) {
         self.scanner = scanner
+        self.remover = remover
         self.volumeInfo = VolumeStorageInfo.current(for: "/")
         self.initialRootDirectories = FolderSizeScanner.listImmediateDirectories(at: "/")
     }
@@ -241,6 +248,96 @@ public final class FolderStorageSession {
 
     public func clearError() {
         errorMessage = nil
+    }
+
+    public func clearLastRemovalMessage() {
+        lastRemovalMessage = nil
+    }
+
+    public func canRemove(_ item: FolderStorageItem) -> Bool {
+        guard item.isDirectory, !isScanning, !isRemoving else {
+            return false
+        }
+        return PathGuard.isRemovable(item.path)
+    }
+
+    public func removeItem(_ item: FolderStorageItem, mode: RemovalMode) async {
+        guard canRemove(item) else {
+            errorMessage = "系统保护路径，禁止删除：\(item.path)"
+            return
+        }
+
+        isRemoving = true
+        errorMessage = nil
+        lastRemovalMessage = nil
+        let remover = self.remover
+        let targetPath = item.path
+
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try remover.remove(path: targetPath, mode: mode)
+            }.value
+
+            pruneRemovedItemFromCache(item)
+            if let refreshedVolume = VolumeStorageInfo.current(for: "/") {
+                volumeInfo = refreshedVolume
+            }
+            let verb = mode == .permanentDelete ? "已直接删除" : "已移到回收站 ♻️"
+            lastRemovalMessage = "\(verb)：\(item.name)"
+        } catch {
+            let verb = mode == .permanentDelete ? "直接删除" : "移到回收站"
+            errorMessage = "\(verb)失败：\(error.localizedDescription)"
+        }
+
+        isRemoving = false
+    }
+
+    private func pruneRemovedItemFromCache(_ item: FolderStorageItem) {
+        let removedPath = item.path
+        let prefix = removedPath == "/" ? "/" : removedPath + "/"
+
+        initialRootDirectories.removeAll { $0.path == removedPath }
+        unscannedFallbackItems.removeAll { $0.path == removedPath }
+
+        for key in Array(cachedChildrenByParent.keys) {
+            if key == removedPath || key.hasPrefix(prefix) {
+                cachedChildrenByParent.removeValue(forKey: key)
+            } else if var children = cachedChildrenByParent[key] {
+                let originalCount = children.count
+                children.removeAll { $0.path == removedPath }
+                if children.count != originalCount {
+                    cachedChildrenByParent[key] = children
+                }
+            }
+        }
+
+        for key in Array(cachedTotalBytesByPath.keys) {
+            if key == removedPath || key.hasPrefix(prefix) {
+                cachedTotalBytesByPath.removeValue(forKey: key)
+            } else if isAncestor(key, of: removedPath), let existing = cachedTotalBytesByPath[key] {
+                cachedTotalBytesByPath[key] = max(0, existing - item.allocatedBytes)
+            }
+        }
+
+        // Also update ancestor rows in cachedChildrenByParent so displayed sizes reflect removal.
+        if item.allocatedBytes > 0 {
+            for (parentKey, children) in cachedChildrenByParent {
+                var updated = children
+                var changed = false
+                for index in updated.indices {
+                    if isAncestor(updated[index].path, of: removedPath) {
+                        updated[index].allocatedBytes = max(0, updated[index].allocatedBytes - item.allocatedBytes)
+                        updated[index].logicalBytes = max(0, updated[index].logicalBytes - item.logicalBytes)
+                        updated[index].fileCount = max(0, updated[index].fileCount - item.fileCount)
+                        changed = true
+                    }
+                }
+                if changed {
+                    updated.sort { $0.allocatedBytes > $1.allocatedBytes }
+                    cachedChildrenByParent[parentKey] = updated
+                }
+            }
+        }
     }
 
     private func finishCancelled() {

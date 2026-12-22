@@ -19,6 +19,15 @@ public enum PathGuard {
         }
     }
 
+    public static func isRemovable(_ path: String) -> Bool {
+        let candidate = PathNormalizer.canonical(path)
+        let home = PathNormalizer.canonical(NSHomeDirectory())
+        guard candidate != "/", candidate != home else {
+            return false
+        }
+        return !isProtected(path)
+    }
+
     public static func isInsidePackageOrRepository(_ path: String) -> Bool {
         let parts = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
         for part in parts where part != "/" {

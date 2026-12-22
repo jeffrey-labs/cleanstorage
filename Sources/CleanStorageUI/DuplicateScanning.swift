@@ -18,6 +18,14 @@ public protocol DuplicateScanning: Sendable {
 
 public protocol DuplicateTrashing: Sendable {
     func apply(_ plan: TrashPlan, cancellation: ScanCancellation) -> TrashApplyResult
+    func apply(_ plan: TrashPlan, mode: RemovalMode, cancellation: ScanCancellation) -> TrashApplyResult
+}
+
+extension DuplicateTrashing {
+    public func apply(_ plan: TrashPlan, mode: RemovalMode, cancellation: ScanCancellation) -> TrashApplyResult {
+        let result = apply(plan, cancellation: cancellation)
+        return TrashApplyResult(moved: result.moved, failed: result.failed, mode: mode)
+    }
 }
 
 extension DuplicateScanning {
@@ -72,6 +80,10 @@ public struct LiveDuplicateTrasher: DuplicateTrashing {
     public init() {}
 
     public func apply(_ plan: TrashPlan, cancellation: ScanCancellation) -> TrashApplyResult {
-        TrashMover(cancellation: cancellation).apply(plan)
+        TrashMover(mode: .trash, cancellation: cancellation).apply(plan)
+    }
+
+    public func apply(_ plan: TrashPlan, mode: RemovalMode, cancellation: ScanCancellation) -> TrashApplyResult {
+        TrashMover(mode: mode, cancellation: cancellation).apply(plan)
     }
 }

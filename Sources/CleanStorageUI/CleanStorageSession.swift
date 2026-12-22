@@ -33,11 +33,17 @@ public final class CleanStorageSession {
     public private(set) var selectedFileAnalysis: FileContentAnalysis?
     public private(set) var selectedTrashPaths: Set<String> = []
     public private(set) var selectedScanKinds: Set<FileKind> = Set(FileKind.allCases)
-    public private(set) var activeResultKindFilter: FileKind?
+    public private(set) var includedResultKinds: Set<FileKind> = Set(FileKind.allCases)
     public private(set) var showDuplicatesOnly: Bool = false
+    public private(set) var pendingRemovalMode: RemovalMode = .trash
+
+    public var activeResultKindFilter: FileKind? {
+        includedResultKinds.count == 1 ? includedResultKinds.first : nil
+    }
 
     private let scanner: any DuplicateScanning
     private let trasher: any DuplicateTrashing
+    private let itemRemover: any ItemRemoving
     private var cancellation: ScanCancellation?
     private var baselinePlan: TrashPlan?
     private var cachedFilteredResultFiles: [FileRecord]?
@@ -52,10 +58,12 @@ public final class CleanStorageSession {
 
     public init(
         scanner: any DuplicateScanning = LiveDuplicateScanner(),
-        trasher: any DuplicateTrashing = LiveDuplicateTrasher()
+        trasher: any DuplicateTrashing = LiveDuplicateTrasher(),
+        itemRemover: any ItemRemoving = LiveItemRemover()
     ) {
         self.scanner = scanner
         self.trasher = trasher
+        self.itemRemover = itemRemover
     }
 
     public var canScan: Bool {
@@ -117,11 +125,8 @@ public final class CleanStorageSession {
         for group in snapshot.result.groups {
             let eligible = group.files.filter { file in
                 guard !isSkippedFromTrash(file.path) else { return false }
-                if let filter = activeResultKindFilter {
-                    let kind = duplicateRecordsByPath[file.path]?.kind ?? FileContentAnalyzer.kind(for: file.path)
-                    return kind == filter
-                }
-                return true
+                let kind = duplicateRecordsByPath[file.path]?.kind ?? FileContentAnalyzer.kind(for: file.path)
+                return includedResultKinds.contains(kind)
             }
             if eligible.count >= 2 {
                 total += eligible.count - 1
@@ -131,13 +136,56 @@ public final class CleanStorageSession {
     }
 
     public var visibleSelectedTrashCount: Int {
-        guard let filter = activeResultKindFilter else {
+        if isAllResultKindsIncluded {
             return selectedTrashPaths.count
         }
         var count = 0
         for path in selectedTrashPaths {
             let kind = duplicateRecordsByPath[path]?.kind ?? FileContentAnalyzer.kind(for: path)
-            if kind == filter {
+            if includedResultKinds.contains(kind) {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    public var visibleDuplicateFileCount: Int {
+        if isAllResultKindsIncluded {
+            return duplicatePathSet.count
+        }
+        var count = 0
+        for path in duplicatePathSet {
+            let kind = duplicateRecordsByPath[path]?.kind ?? FileContentAnalyzer.kind(for: path)
+            if includedResultKinds.contains(kind) {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    public var visibleDuplicateGroupCount: Int {
+        guard let snapshot else { return 0 }
+        if isAllResultKindsIncluded {
+            return snapshot.result.groups.count
+        }
+        var count = 0
+        for group in snapshot.result.groups {
+            let hasMatchingFile = group.files.contains { file in
+                let kind = duplicateRecordsByPath[file.path]?.kind ?? FileContentAnalyzer.kind(for: file.path)
+                return includedResultKinds.contains(kind)
+            }
+            if hasMatchingFile {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    public func duplicateCount(for kind: FileKind) -> Int {
+        var count = 0
+        for path in duplicatePathSet {
+            let fileKind = duplicateRecordsByPath[path]?.kind ?? FileContentAnalyzer.kind(for: path)
+            if fileKind == kind {
                 count += 1
             }
         }
@@ -151,7 +199,7 @@ public final class CleanStorageSession {
 
     public func selectAllVisibleDuplicateExtras() {
         guard let snapshot, phase == .results || phase == .finished else { return }
-        guard let filter = activeResultKindFilter else {
+        if isAllResultKindsIncluded {
             selectAllDuplicateExtras()
             return
         }
@@ -164,7 +212,7 @@ public final class CleanStorageSession {
                 .filter { path in
                     guard !isSkippedFromTrash(path) else { return false }
                     let kind = duplicateRecordsByPath[path]?.kind ?? FileContentAnalyzer.kind(for: path)
-                    return kind == filter
+                    return includedResultKinds.contains(kind)
                 }
             guard eligible.count >= 2 else { continue }
             for path in eligible {
@@ -180,14 +228,14 @@ public final class CleanStorageSession {
 
     public func clearVisibleTrashSelection() {
         guard phase == .results || phase == .finished else { return }
-        guard let filter = activeResultKindFilter else {
+        if isAllResultKindsIncluded {
             clearTrashSelection()
             return
         }
 
         selectedTrashPaths = selectedTrashPaths.filter { path in
             let kind = duplicateRecordsByPath[path]?.kind ?? FileContentAnalyzer.kind(for: path)
-            return kind != filter
+            return !includedResultKinds.contains(kind)
         }
         rebuildPlanFromSelection()
     }
@@ -231,9 +279,56 @@ public final class CleanStorageSession {
         selectedScanKinds = kinds
     }
 
+    public var isAllResultKindsIncluded: Bool {
+        includedResultKinds.count == FileKind.allCases.count
+    }
+
+    public func isResultKindIncluded(_ kind: FileKind) -> Bool {
+        includedResultKinds.contains(kind)
+    }
+
+    public func setResultKind(_ kind: FileKind, included: Bool) {
+        if included {
+            guard includedResultKinds.insert(kind).inserted else { return }
+        } else {
+            guard includedResultKinds.remove(kind) != nil else { return }
+        }
+        rebuildFilteredResultFiles()
+    }
+
+    public func toggleResultKind(_ kind: FileKind) {
+        setResultKind(kind, included: !includedResultKinds.contains(kind))
+    }
+
+    public func includeAllResultKinds() {
+        let all = Set(FileKind.allCases)
+        guard includedResultKinds != all else { return }
+        includedResultKinds = all
+        rebuildFilteredResultFiles()
+    }
+
+    public func clearAllResultKinds() {
+        guard !includedResultKinds.isEmpty else { return }
+        includedResultKinds = []
+        rebuildFilteredResultFiles()
+    }
+
+    public func includeOnlyResultKinds(_ kinds: Set<FileKind>) {
+        guard includedResultKinds != kinds else { return }
+        includedResultKinds = kinds
+        rebuildFilteredResultFiles()
+    }
+
+    public func resetResultFilters() {
+        includedResultKinds = Set(FileKind.allCases)
+        showDuplicatesOnly = false
+        rebuildFilteredResultFiles()
+    }
+
     public func setResultKindFilter(_ kind: FileKind?) {
-        guard activeResultKindFilter != kind else { return }
-        activeResultKindFilter = kind
+        let target: Set<FileKind> = kind.map { [$0] } ?? Set(FileKind.allCases)
+        guard includedResultKinds != target else { return }
+        includedResultKinds = target
         rebuildFilteredResultFiles()
     }
 
@@ -259,7 +354,7 @@ public final class CleanStorageSession {
         contentSummary = []
         selectedFilePath = nil
         selectedFileAnalysis = nil
-        activeResultKindFilter = nil
+        includedResultKinds = Set(FileKind.allCases)
         clearResultCaches()
         resetTrashSelection()
         phase = .idle
@@ -277,7 +372,7 @@ public final class CleanStorageSession {
         contentSummary = []
         selectedFilePath = nil
         selectedFileAnalysis = nil
-        activeResultKindFilter = nil
+        includedResultKinds = Set(FileKind.allCases)
         clearResultCaches()
         resetTrashSelection()
         scanProgress = ScanProgress(
@@ -382,7 +477,7 @@ public final class CleanStorageSession {
             plan = nil
             contentSummary = []
             scanProgress = nil
-            activeResultKindFilter = nil
+            includedResultKinds = Set(FileKind.allCases)
             clearResultCaches()
             resetTrashSelection()
             phase = .idle
@@ -421,16 +516,26 @@ public final class CleanStorageSession {
         errorMessage = nil
     }
 
-    public func beginTrashPreview() {
+    public func beginTrashPreview(mode: RemovalMode = .trash) {
         guard phase == .results || phase == .finished else {
             return
         }
         guard let plan, !plan.pending.isEmpty else {
-            errorMessage = "没有需要移到废纸篓的重复文件"
+            errorMessage = mode == .permanentDelete
+                ? "没有需要直接删除的重复文件"
+                : "没有需要移到废纸篓的重复文件"
             return
         }
+        pendingRemovalMode = mode
         errorMessage = nil
         phase = .confirmingTrash
+    }
+
+    public func setPendingRemovalMode(_ mode: RemovalMode) {
+        guard phase == .confirmingTrash else {
+            return
+        }
+        pendingRemovalMode = mode
     }
 
     public func cancelTrashPreview() {
@@ -445,6 +550,7 @@ public final class CleanStorageSession {
             return
         }
 
+        let mode = pendingRemovalMode
         phase = .moving
         errorMessage = nil
         let cancellation = ScanCancellation()
@@ -452,13 +558,56 @@ public final class CleanStorageSession {
         let trasher = self.trasher
 
         let result = await Task.detached(priority: .userInitiated) {
-            trasher.apply(plan, cancellation: cancellation)
+            trasher.apply(plan, mode: mode, cancellation: cancellation)
         }.value
 
         applyResult = result
         phase = .finished
         self.cancellation = nil
         await rescanPreservingApplyResult()
+    }
+
+    public func canRemoveSingleFile(_ path: String) -> Bool {
+        guard !isBusy, phase == .results || phase == .finished else {
+            return false
+        }
+        return PathGuard.isRemovable(path)
+    }
+
+    public func removeSingleFile(at path: String, mode: RemovalMode) async {
+        guard canRemoveSingleFile(path) else {
+            errorMessage = "系统保护路径，禁止删除：\(path)"
+            return
+        }
+
+        phase = .moving
+        errorMessage = nil
+        pendingRemovalMode = mode
+        let remover = self.itemRemover
+        let record = resultFiles.first { $0.path == path }
+        let removedItem = TrashItem(
+            path: path,
+            logicalSize: record?.logicalSize ?? 0,
+            allocatedSize: record?.allocatedSize ?? 0
+        )
+
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try remover.remove(path: path, mode: mode)
+            }.value
+
+            applyResult = TrashApplyResult(moved: [removedItem], failed: [], mode: mode)
+            if selectedFilePath == path {
+                selectedFilePath = nil
+                selectedFileAnalysis = nil
+            }
+            phase = .finished
+            await rescanPreservingApplyResult()
+        } catch {
+            phase = snapshot == nil ? .idle : .results
+            let actionTitle = mode == .permanentDelete ? "直接删除" : "移到回收站"
+            errorMessage = "\(actionTitle)失败：\(error.localizedDescription)"
+        }
     }
 
     public func isSelectedForTrash(_ path: String) -> Bool {
@@ -507,7 +656,7 @@ public final class CleanStorageSession {
         contentSummary = []
         selectedFilePath = nil
         selectedFileAnalysis = nil
-        activeResultKindFilter = nil
+        includedResultKinds = Set(FileKind.allCases)
         scanProgress = nil
         clearResultCaches()
         resetTrashSelection()
@@ -527,15 +676,15 @@ public final class CleanStorageSession {
     }
 
     private func rebuildFilteredResultFiles() {
-        guard showDuplicatesOnly || activeResultKindFilter != nil else {
+        guard showDuplicatesOnly || !isAllResultKindsIncluded else {
             cachedFilteredResultFiles = nil
             return
         }
         cachedFilteredResultFiles = resultFiles.filter { record in
-            if showDuplicatesOnly && !duplicatePathSet.contains(record.path) {
+            if !includedResultKinds.contains(record.kind) {
                 return false
             }
-            if let filter = activeResultKindFilter, record.kind != filter {
+            if showDuplicatesOnly && !duplicatePathSet.contains(record.path) {
                 return false
             }
             return true

@@ -98,7 +98,7 @@ struct SidebarView: View {
                 Text(statusText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text("多余副本只会移到废纸篓，不会直接删除。")
+                Text("支持移到回收站 ♻️ 或直接删除，操作前均需确认。")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
             }
@@ -157,13 +157,19 @@ struct SidebarView: View {
             }
             return "正在扫描，请稍候…"
         case .results:
-            return "扫描完成。勾选要移走的重复副本，确认后移到废纸篓。"
+            return "扫描完成。勾选重复副本后可移到回收站 ♻️ 或直接删除。"
         case .confirmingTrash:
-            return "请确认将要移到废纸篓的文件。"
+            return session.pendingRemovalMode == .permanentDelete
+                ? "请确认将要直接永久删除的文件。"
+                : "请确认将要移到回收站 ♻️ 的文件。"
         case .moving:
-            return "正在移到废纸篓…"
+            return session.pendingRemovalMode == .permanentDelete
+                ? "正在直接删除…"
+                : "正在移到回收站…"
         case .finished:
-            return "处理完成。文件可从废纸篓恢复。"
+            return session.applyResult?.mode == .permanentDelete
+                ? "直接删除完成。"
+                : "处理完成。文件可从回收站恢复。"
         }
     }
 }

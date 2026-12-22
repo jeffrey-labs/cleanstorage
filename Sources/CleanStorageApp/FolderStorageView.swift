@@ -28,10 +28,17 @@ private enum StorageDisplayMode: String, CaseIterable, Identifiable {
     }
 }
 
+private struct PendingFolderRemoval: Identifiable {
+    let id = UUID()
+    let item: FolderStorageItem
+    let mode: RemovalMode
+}
+
 struct FolderStorageView: View {
     @Bindable var storageSession: FolderStorageSession
     var onOpenDuplicateScan: (String) -> Void
     @State private var displayMode: StorageDisplayMode = .hierarchy
+    @State private var pendingRemoval: PendingFolderRemoval?
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 220, maximum: 300), spacing: 12)
@@ -44,6 +51,39 @@ struct FolderStorageView: View {
 
             if storageSession.isScanning {
                 liveScanningBanner
+                Divider()
+            } else if storageSession.isRemoving {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在处理文件删除…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.08))
+                Divider()
+            } else if let removalMessage = storageSession.lastRemovalMessage {
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text(removalMessage)
+                        .font(.callout)
+                    Spacer()
+                    Button {
+                        storageSession.clearLastRemovalMessage()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color.green.opacity(0.08))
                 Divider()
             }
 
@@ -67,6 +107,35 @@ struct FolderStorageView: View {
             }
         } message: {
             Text(storageSession.errorMessage ?? "")
+        }
+        .alert(
+            pendingRemoval?.mode == .permanentDelete ? "确认永久删除文件夹？" : "确认移到回收站 ♻️？",
+            isPresented: Binding(
+                get: { pendingRemoval != nil },
+                set: { if !$0 { pendingRemoval = nil } }
+            ),
+            presenting: pendingRemoval
+        ) { target in
+            Button("取消", role: .cancel) {
+                pendingRemoval = nil
+            }
+            if target.mode == .permanentDelete {
+                Button("确认直接删除", role: .destructive) {
+                    pendingRemoval = nil
+                    Task { await storageSession.removeItem(target.item, mode: .permanentDelete) }
+                }
+            } else {
+                Button("♻️ 移到回收站") {
+                    pendingRemoval = nil
+                    Task { await storageSession.removeItem(target.item, mode: .trash) }
+                }
+            }
+        } message: { target in
+            if target.mode == .permanentDelete {
+                Text("此操作将直接永久删除「\(target.item.name)」及其全部内容（\(ByteFormat.gigabytes(target.item.allocatedBytes))），无法从回收站恢复！\n\(target.item.path)")
+            } else {
+                Text("将把「\(target.item.name)」（\(ByteFormat.gigabytes(target.item.allocatedBytes))）移到回收站，之后可从废纸篓恢复。\n\(target.item.path)")
+            }
         }
     }
 
@@ -206,12 +275,19 @@ struct FolderStorageView: View {
                                 item: item,
                                 parentTotalBytes: totalBytes,
                                 hasScannedSize: hasSizes,
+                                canRemove: storageSession.canRemove(item),
                                 onOpen: {
                                     guard item.isDirectory else { return }
                                     Task { await storageSession.openFolder(item.path) }
                                 },
                                 onDuplicateScan: {
                                     onOpenDuplicateScan(item.path)
+                                },
+                                onTrash: {
+                                    pendingRemoval = PendingFolderRemoval(item: item, mode: .trash)
+                                },
+                                onDelete: {
+                                    pendingRemoval = PendingFolderRemoval(item: item, mode: .permanentDelete)
                                 }
                             )
                         }
@@ -227,7 +303,10 @@ struct FolderStorageView: View {
                             hasScannedSize: hasSizes,
                             depth: 0,
                             storageSession: storageSession,
-                            onDuplicateScan: onOpenDuplicateScan
+                            onDuplicateScan: onOpenDuplicateScan,
+                            onRequestRemoval: { targetItem, mode in
+                                pendingRemoval = PendingFolderRemoval(item: targetItem, mode: mode)
+                            }
                         )
                     }
                 }
@@ -335,6 +414,7 @@ private struct FolderHierarchyNodeView: View {
     var depth: Int
     @Bindable var storageSession: FolderStorageSession
     var onDuplicateScan: (String) -> Void
+    var onRequestRemoval: (FolderStorageItem, RemovalMode) -> Void
 
     @State private var isExpanded = false
 
@@ -354,7 +434,8 @@ private struct FolderHierarchyNodeView: View {
                         hasScannedSize: true,
                         depth: depth + 1,
                         storageSession: storageSession,
-                        onDuplicateScan: onDuplicateScan
+                        onDuplicateScan: onDuplicateScan,
+                        onRequestRemoval: onRequestRemoval
                     )
                 }
             } label: {
@@ -362,11 +443,18 @@ private struct FolderHierarchyNodeView: View {
                     item: item,
                     parentTotalBytes: parentTotalBytes,
                     hasScannedSize: hasScannedSize,
+                    canRemove: storageSession.canRemove(item),
                     onOpen: {
                         Task { await storageSession.openFolder(item.path) }
                     },
                     onDuplicateScan: {
                         onDuplicateScan(item.path)
+                    },
+                    onTrash: {
+                        onRequestRemoval(item, .trash)
+                    },
+                    onDelete: {
+                        onRequestRemoval(item, .permanentDelete)
                     }
                 )
             }
@@ -375,12 +463,19 @@ private struct FolderHierarchyNodeView: View {
                 item: item,
                 parentTotalBytes: parentTotalBytes,
                 hasScannedSize: hasScannedSize,
+                canRemove: storageSession.canRemove(item),
                 onOpen: {
                     guard item.isDirectory else { return }
                     Task { await storageSession.openFolder(item.path) }
                 },
                 onDuplicateScan: {
                     onDuplicateScan(item.path)
+                },
+                onTrash: {
+                    onRequestRemoval(item, .trash)
+                },
+                onDelete: {
+                    onRequestRemoval(item, .permanentDelete)
                 }
             )
         }
@@ -391,8 +486,11 @@ private struct FolderStorageTile: View {
     var item: FolderStorageItem
     var parentTotalBytes: Int64
     var hasScannedSize: Bool
+    var canRemove: Bool
     var onOpen: () -> Void
     var onDuplicateScan: () -> Void
+    var onTrash: () -> Void
+    var onDelete: () -> Void
 
     private var share: Double {
         guard hasScannedSize, parentTotalBytes > 0, item.allocatedBytes > 0 else { return 0 }
@@ -481,6 +579,20 @@ private struct FolderStorageTile: View {
                         .foregroundStyle(.tertiary)
                 }
             }
+
+            if canRemove {
+                HStack(spacing: 8) {
+                    Button("♻️ 回收站", action: onTrash)
+                        .buttonStyle(.bordered)
+                        .tint(.orange)
+                        .controlSize(.mini)
+                    Button("直接删除", role: .destructive, action: onDelete)
+                        .buttonStyle(.bordered)
+                        .tint(.red)
+                        .controlSize(.mini)
+                    Spacer()
+                }
+            }
         }
         .padding(14)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
@@ -510,6 +622,15 @@ private struct FolderStorageTile: View {
                 Button("在 Finder 中显示") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
                 }
+                if canRemove {
+                    Divider()
+                    Button("♻️ 移到回收站") {
+                        onTrash()
+                    }
+                    Button("直接删除", role: .destructive) {
+                        onDelete()
+                    }
+                }
             }
         }
     }
@@ -529,8 +650,11 @@ private struct FolderStorageRow: View {
     var item: FolderStorageItem
     var parentTotalBytes: Int64
     var hasScannedSize: Bool
+    var canRemove: Bool
     var onOpen: () -> Void
     var onDuplicateScan: () -> Void
+    var onTrash: () -> Void
+    var onDelete: () -> Void
 
     private var share: Double {
         guard hasScannedSize, parentTotalBytes > 0, item.allocatedBytes > 0 else { return 0 }
@@ -610,6 +734,26 @@ private struct FolderStorageRow: View {
                 }
             }
 
+            if canRemove {
+                HStack(spacing: 6) {
+                    Button(action: onTrash) {
+                        Text("♻️")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                    .controlSize(.small)
+                    .help("移到回收站")
+
+                    Button(role: .destructive, action: onDelete) {
+                        Image(systemName: "trash.slash")
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                    .controlSize(.small)
+                    .help("直接删除（不可恢复）")
+                }
+            }
+
             if item.isDirectory {
                 Button(action: onOpen) {
                     Image(systemName: "arrow.right.circle")
@@ -636,6 +780,15 @@ private struct FolderStorageRow: View {
                 }
                 Button("在 Finder 中显示") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
+                }
+                if canRemove {
+                    Divider()
+                    Button("♻️ 移到回收站") {
+                        onTrash()
+                    }
+                    Button("直接删除", role: .destructive) {
+                        onDelete()
+                    }
                 }
             }
         }
