@@ -49,6 +49,24 @@ final class DuplicateFinderTests: XCTestCase {
         XCTAssertEqual(Set(result.skipped.map(\.path)), ["/tmp/missing-a", "/tmp/missing-b"])
     }
 
+    func testHardLinksShareSingleHashCalculation() throws {
+        let dir = try TestSupport.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let a = dir.appendingPathComponent("a.bin")
+        let b = dir.appendingPathComponent("b.bin")
+        try TestSupport.write(a, data: Data(repeating: 0x42, count: 200_000))
+        try FileManager.default.linkItem(at: a, to: b)
+
+        let files = try FileEnumerator().enumerate(path: dir.path).files
+        let counting = CountingHasher()
+        let result = try DuplicateFinder(hasher: counting).findDuplicates(in: files)
+
+        XCTAssertEqual(result.groups.count, 1)
+        XCTAssertEqual(result.groups[0].files.count, 2)
+        XCTAssertEqual(counting.partialCount, 1)
+        XCTAssertEqual(counting.fullCount, 1)
+    }
+
     private func record(path: String, size: Int64) -> FileRecord {
         FileRecord(
             path: path,
@@ -74,5 +92,41 @@ private struct FakeHasher: FileHashing {
     func fullDigest(path: String) throws -> String {
         if let value = full[path] { return value }
         throw ScanFailure.invalidInput(path)
+    }
+}
+
+private final class CountingHasher: FileHashing, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _partialCount = 0
+    private var _fullCount = 0
+
+    var partialCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _partialCount
+    }
+
+    var fullCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _fullCount
+    }
+
+    func partialDigest(path: String, logicalSize: Int64) throws -> String {
+        lock.lock()
+        _partialCount += 1
+        lock.unlock()
+        return try FileHasher.partialDigest(path: path, logicalSize: logicalSize)
+    }
+
+    func fullDigest(path: String) throws -> String {
+        try fullDigest(path: path, cancellation: nil)
+    }
+
+    func fullDigest(path: String, cancellation: ScanCancellation?) throws -> String {
+        lock.lock()
+        _fullCount += 1
+        lock.unlock()
+        return try FileHasher.fullDigest(path: path, cancellation: cancellation)
     }
 }

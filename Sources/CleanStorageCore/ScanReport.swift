@@ -15,6 +15,13 @@ public enum ScanReport {
             "groups: \(result.groups.count)"
         ]
 
+        if !result.kindSummary.isEmpty {
+            lines.append("kinds: \(result.kindSummary.count)")
+            for item in result.kindSummary {
+                lines.append("  kind: \(item.kind.rawValue) files=\(item.fileCount) bytes=\(item.totalBytes)")
+            }
+        }
+
         for (index, group) in result.groups.enumerated() {
             lines.append("group \(index + 1):")
             lines.append("  sha256: \(group.sha256)")

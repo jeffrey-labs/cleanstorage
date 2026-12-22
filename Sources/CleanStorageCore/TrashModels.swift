@@ -7,6 +7,7 @@ public struct TrashItem: Equatable, Codable, Sendable {
     public var volumeIdentifier: String
     public var fileResourceIdentifier: String
     public var fileContentIdentifier: Int64?
+    public var sha256: String?
 
     public init(
         path: String,
@@ -14,7 +15,8 @@ public struct TrashItem: Equatable, Codable, Sendable {
         allocatedSize: Int64,
         volumeIdentifier: String = "",
         fileResourceIdentifier: String = "",
-        fileContentIdentifier: Int64? = nil
+        fileContentIdentifier: Int64? = nil,
+        sha256: String? = nil
     ) {
         self.path = path
         self.logicalSize = logicalSize
@@ -22,6 +24,7 @@ public struct TrashItem: Equatable, Codable, Sendable {
         self.volumeIdentifier = volumeIdentifier
         self.fileResourceIdentifier = fileResourceIdentifier
         self.fileContentIdentifier = fileContentIdentifier
+        self.sha256 = sha256
     }
 }
 

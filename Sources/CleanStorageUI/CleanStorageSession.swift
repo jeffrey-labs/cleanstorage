@@ -32,11 +32,22 @@ public final class CleanStorageSession {
     public private(set) var selectedFilePath: String?
     public private(set) var selectedFileAnalysis: FileContentAnalysis?
     public private(set) var selectedTrashPaths: Set<String> = []
+    public private(set) var selectedScanKinds: Set<FileKind> = Set(FileKind.allCases)
+    public private(set) var activeResultKindFilter: FileKind?
 
     private let scanner: any DuplicateScanning
     private let trasher: any DuplicateTrashing
     private var cancellation: ScanCancellation?
     private var baselinePlan: TrashPlan?
+    private var cachedResultFiles: [FileRecord] = []
+    private var recordsByPath: [String: FileRecord] = [:]
+    private var fileKindsByPath: [String: FileKind] = [:]
+    private var digestByPathCache: [String: String] = [:]
+    private var scannedLinkCounts: [String: Int] = [:]
+    private var duplicatePathSet: Set<String> = []
+    private var skippedPathSet: Set<String> = []
+    private var roleByPath: [String: FileRole] = [:]
+    private var analysisGeneration = 0
 
     public init(
         scanner: any DuplicateScanning = LiveDuplicateScanner(),
@@ -47,7 +58,15 @@ public final class CleanStorageSession {
     }
 
     public var canScan: Bool {
-        selectedPath != nil && phase != .scanning && phase != .moving
+        selectedPath != nil && !selectedScanKinds.isEmpty && phase != .scanning && phase != .moving
+    }
+
+    public var isAllScanKindsSelected: Bool {
+        selectedScanKinds.count == FileKind.allCases.count
+    }
+
+    public var isMediaScanKindsSelected: Bool {
+        selectedScanKinds == FileKind.mediaKinds
     }
 
     public var canTrash: Bool {
@@ -55,7 +74,57 @@ public final class CleanStorageSession {
     }
 
     public var resultFiles: [FileRecord] {
-        (snapshot?.records ?? []).sorted { $0.path < $1.path }
+        cachedResultFiles
+    }
+
+    public var filteredResultFiles: [FileRecord] {
+        guard let filter = activeResultKindFilter else {
+            return cachedResultFiles
+        }
+        return cachedResultFiles.filter { fileKind(for: $0.path) == filter }
+    }
+
+    public func fileKind(for path: String) -> FileKind {
+        fileKindsByPath[path] ?? FileContentAnalyzer.kind(for: path)
+    }
+
+    public func isScanKindSelected(_ kind: FileKind) -> Bool {
+        selectedScanKinds.contains(kind)
+    }
+
+    public func setScanKind(_ kind: FileKind, selected: Bool) {
+        guard !isBusy else { return }
+        if selected {
+            selectedScanKinds.insert(kind)
+        } else {
+            selectedScanKinds.remove(kind)
+        }
+    }
+
+    public func toggleScanKind(_ kind: FileKind) {
+        setScanKind(kind, selected: !selectedScanKinds.contains(kind))
+    }
+
+    public func selectAllScanKinds() {
+        guard !isBusy else { return }
+        selectedScanKinds = Set(FileKind.allCases)
+    }
+
+    public func selectOnlyScanKinds(_ kinds: Set<FileKind>) {
+        guard !isBusy else { return }
+        selectedScanKinds = kinds
+    }
+
+    public func setResultKindFilter(_ kind: FileKind?) {
+        activeResultKindFilter = kind
+    }
+
+    public var duplicateFileCount: Int {
+        duplicatePathSet.count
+    }
+
+    public var selectedReclaimableBytes: Int64 {
+        plan?.reclaimableBytes ?? 0
     }
 
     public var isBusy: Bool {
@@ -72,12 +141,14 @@ public final class CleanStorageSession {
         contentSummary = []
         selectedFilePath = nil
         selectedFileAnalysis = nil
+        activeResultKindFilter = nil
+        clearResultCaches()
         resetTrashSelection()
         phase = .idle
     }
 
     public func scan() async {
-        guard let path = selectedPath, phase != .scanning, phase != .moving else {
+        guard let path = selectedPath, !selectedScanKinds.isEmpty, phase != .scanning, phase != .moving else {
             return
         }
 
@@ -88,6 +159,8 @@ public final class CleanStorageSession {
         contentSummary = []
         selectedFilePath = nil
         selectedFileAnalysis = nil
+        activeResultKindFilter = nil
+        clearResultCaches()
         resetTrashSelection()
         scanProgress = ScanProgress(
             stage: .enumerating,
@@ -101,6 +174,7 @@ public final class CleanStorageSession {
         let cancellation = ScanCancellation()
         self.cancellation = cancellation
         let scanner = self.scanner
+        let includedKinds: Set<FileKind>? = isAllScanKindsSelected ? nil : selectedScanKinds
         let relay = ScanProgressRelay { [weak self] progress in
             guard let self, self.phase == .scanning else { return }
             self.scanProgress = progress
@@ -108,7 +182,7 @@ public final class CleanStorageSession {
 
         do {
             let snapshot = try await Task.detached(priority: .userInitiated) {
-                try scanner.scan(path: path, cancellation: cancellation) { progress in
+                try scanner.scan(path: path, includedKinds: includedKinds, cancellation: cancellation) { progress in
                     relay.publish(progress)
                 }
             }.value
@@ -119,10 +193,30 @@ public final class CleanStorageSession {
             }
 
             self.snapshot = snapshot
+            self.cachedResultFiles = snapshot.records.sorted { $0.path < $1.path }
+            self.recordsByPath = Dictionary(uniqueKeysWithValues: snapshot.records.map { ($0.path, $0) })
+            self.fileKindsByPath = Dictionary(
+                uniqueKeysWithValues: snapshot.records.map { ($0.path, FileContentAnalyzer.kind(for: $0.path)) }
+            )
+            self.scannedLinkCounts = SpaceAccountant.scannedLinkCounts(for: snapshot.records)
+            var digests: [String: String] = [:]
+            var duplicates: Set<String> = []
+            for group in snapshot.result.groups {
+                for file in group.files {
+                    digests[file.path] = group.sha256
+                    duplicates.insert(file.path)
+                }
+            }
+            self.digestByPathCache = digests
+            self.duplicatePathSet = duplicates
             let planned = TrashPlanner.plan(groups: snapshot.result.groups, records: snapshot.records)
             self.baselinePlan = planned
+            self.skippedPathSet = Set(
+                snapshot.result.skipped.map(\.path) + planned.skipped.map(\.path)
+            )
             self.selectedTrashPaths = Set(planned.pending.map(\.path))
             self.plan = planned
+            rebuildRoleCache()
             self.contentSummary = FileContentAnalyzer.summarize(records: snapshot.records)
             self.scanProgress = nil
             phase = .results
@@ -133,6 +227,8 @@ public final class CleanStorageSession {
             plan = nil
             contentSummary = []
             scanProgress = nil
+            activeResultKindFilter = nil
+            clearResultCaches()
             resetTrashSelection()
             phase = .idle
             errorMessage = DisplayText.scanError(error)
@@ -143,10 +239,22 @@ public final class CleanStorageSession {
 
     public func selectFile(_ path: String?) {
         selectedFilePath = path
-        if let path {
-            selectedFileAnalysis = FileContentAnalyzer.analyze(path: path)
-        } else {
+        analysisGeneration += 1
+        let generation = analysisGeneration
+        guard let path else {
             selectedFileAnalysis = nil
+            return
+        }
+
+        selectedFileAnalysis = nil
+        Task.detached(priority: .userInitiated) {
+            let analysis = FileContentAnalyzer.analyze(path: path)
+            await MainActor.run {
+                guard self.analysisGeneration == generation, self.selectedFilePath == path else {
+                    return
+                }
+                self.selectedFileAnalysis = analysis
+            }
         }
     }
 
@@ -226,19 +334,7 @@ public final class CleanStorageSession {
     }
 
     public func role(for path: String) -> FileRole {
-        if plan?.kept.contains(where: { $0.path == path }) == true {
-            return .keep
-        }
-        if plan?.pending.contains(where: { $0.path == path }) == true {
-            return .trash
-        }
-        if plan?.skipped.contains(where: { $0.path == path }) == true {
-            return .skipped
-        }
-        if snapshot?.result.skipped.contains(where: { $0.path == path }) == true {
-            return .skipped
-        }
-        return .unknown
+        roleByPath[path] ?? .unknown
     }
 
     private func rescanPreservingApplyResult() async {
@@ -256,10 +352,44 @@ public final class CleanStorageSession {
         contentSummary = []
         selectedFilePath = nil
         selectedFileAnalysis = nil
+        activeResultKindFilter = nil
         scanProgress = nil
+        clearResultCaches()
         resetTrashSelection()
         phase = .idle
         errorMessage = "扫描已取消"
+    }
+
+    private func clearResultCaches() {
+        cachedResultFiles = []
+        recordsByPath = [:]
+        fileKindsByPath = [:]
+        digestByPathCache = [:]
+        scannedLinkCounts = [:]
+        duplicatePathSet = []
+        skippedPathSet = []
+        roleByPath = [:]
+    }
+
+    private func rebuildRoleCache() {
+        var roles: [String: FileRole] = [:]
+        if let snapshot {
+            for item in snapshot.result.skipped {
+                roles[item.path] = .skipped
+            }
+        }
+        if let plan {
+            for item in plan.skipped {
+                roles[item.path] = .skipped
+            }
+            for item in plan.pending {
+                roles[item.path] = .trash
+            }
+            for item in plan.kept {
+                roles[item.path] = .keep
+            }
+        }
+        roleByPath = roles
     }
 
     private func resetTrashSelection() {
@@ -271,7 +401,7 @@ public final class CleanStorageSession {
         guard snapshot != nil else {
             return false
         }
-        guard duplicatePaths.contains(path) else {
+        guard duplicatePathSet.contains(path) else {
             return false
         }
         guard !isSkippedFromTrash(path) else {
@@ -302,25 +432,24 @@ public final class CleanStorageSession {
     }
 
     private func rebuildPlanFromSelection() {
-        guard let snapshot, let baselinePlan else {
+        guard let baselinePlan else {
             return
         }
 
-        let recordsByPath = Dictionary(uniqueKeysWithValues: snapshot.records.map { ($0.path, $0) })
         var kept: [TrashItem] = []
         var pending: [TrashItem] = []
         var reclaimableBytes: Int64 = 0
         var keptKeys: Set<String> = []
         var pendingKeys: Set<String> = []
 
-        for path in duplicatePaths.sorted() {
+        for path in duplicatePathSet.sorted() {
             guard let record = recordsByPath[path] else {
                 continue
             }
             if isSkippedFromTrash(path) {
                 continue
             }
-            let item = trashItem(from: record)
+            let item = trashItem(from: record, sha256: digestByPathCache[path])
             if selectedTrashPaths.contains(path) {
                 pending.append(item)
             } else {
@@ -335,7 +464,10 @@ public final class CleanStorageSession {
             }
             let key = SpaceAccountant.storageKey(for: record)
             if !keptKeys.contains(key), pendingKeys.insert(key).inserted {
-                reclaimableBytes += record.allocatedSize
+                reclaimableBytes += SpaceAccountant.reclaimableSize(
+                    for: record,
+                    scannedLinkCounts: scannedLinkCounts
+                )
             }
         }
 
@@ -345,33 +477,25 @@ public final class CleanStorageSession {
             skipped: baselinePlan.skipped,
             reclaimableBytes: reclaimableBytes
         )
-    }
-
-    private var duplicatePaths: Set<String> {
-        Set((snapshot?.result.groups ?? []).flatMap { $0.files.map(\.path) })
+        rebuildRoleCache()
     }
 
     private func isSkippedFromTrash(_ path: String) -> Bool {
-        if PathGuard.isProtected(path) {
+        if skippedPathSet.contains(path) {
             return true
         }
-        if baselinePlan?.skipped.contains(where: { $0.path == path }) == true {
-            return true
-        }
-        if snapshot?.result.skipped.contains(where: { $0.path == path }) == true {
-            return true
-        }
-        return false
+        return PathGuard.isProtected(path)
     }
 
-    private func trashItem(from record: FileRecord) -> TrashItem {
+    private func trashItem(from record: FileRecord, sha256: String?) -> TrashItem {
         TrashItem(
             path: record.path,
             logicalSize: record.logicalSize,
             allocatedSize: record.allocatedSize,
             volumeIdentifier: record.volumeIdentifier,
             fileResourceIdentifier: record.fileResourceIdentifier,
-            fileContentIdentifier: record.fileContentIdentifier
+            fileContentIdentifier: record.fileContentIdentifier,
+            sha256: sha256
         )
     }
 }
@@ -384,8 +508,33 @@ private final class ScanProgressRelay: @unchecked Sendable {
     }
 
     func publish(_ progress: ScanProgress) {
-        Task { @MainActor in
-            handler(progress)
+        lock.lock()
+        latest = progress
+        let shouldSchedule = !scheduled
+        if shouldSchedule {
+            scheduled = true
         }
+        lock.unlock()
+
+        guard shouldSchedule else { return }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            let progress = self.takeLatest()
+            if let progress {
+                self.handler(progress)
+            }
+        }
+    }
+
+    private let lock = NSLock()
+    private var latest: ScanProgress?
+    private var scheduled = false
+
+    private func takeLatest() -> ScanProgress? {
+        lock.lock()
+        defer { lock.unlock() }
+        let progress = latest
+        scheduled = false
+        return progress
     }
 }

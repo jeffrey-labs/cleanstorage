@@ -3,6 +3,7 @@ import Foundation
 public enum TrashPlanner {
     public static func plan(groups: [DuplicateGroup], records: [FileRecord]) -> TrashPlan {
         let recordsByPath = Dictionary(uniqueKeysWithValues: records.map { ($0.path, $0) })
+        let scannedRecords = records
         var kept: [TrashItem] = []
         var pending: [TrashItem] = []
         var skipped: [SkippedItem] = []
@@ -27,7 +28,8 @@ public enum TrashPlanner {
                     allocatedSize: record.allocatedSize,
                     volumeIdentifier: record.volumeIdentifier,
                     fileResourceIdentifier: record.fileResourceIdentifier,
-                    fileContentIdentifier: record.fileContentIdentifier
+                    fileContentIdentifier: record.fileContentIdentifier,
+                    sha256: group.sha256
                 )
                 let key = SpaceAccountant.storageKey(for: record)
 
@@ -47,7 +49,7 @@ public enum TrashPlanner {
                     pending.append(item)
                 }
                 if movedKeys.insert(key).inserted {
-                    reclaimableBytes += record.allocatedSize
+                    reclaimableBytes += SpaceAccountant.reclaimableAllocatedSize(for: record, among: scannedRecords)
                 }
             }
         }

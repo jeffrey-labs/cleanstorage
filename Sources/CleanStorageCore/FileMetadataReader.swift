@@ -32,48 +32,44 @@ struct FileMetadata: Equatable {
 
 enum FileMetadataReader {
     static let resourceKeys: Set<URLResourceKey> = [
-        .isDirectoryKey,
-        .isRegularFileKey,
-        .isSymbolicLinkKey,
-        .fileSizeKey,
         .totalFileAllocatedSizeKey,
-        .volumeIdentifierKey,
-        .fileResourceIdentifierKey,
-        .linkCountKey,
         .fileContentIdentifierKey,
         .isUbiquitousItemKey,
         .ubiquitousItemDownloadingStatusKey
     ]
 
-    static func read(url: URL) throws -> FileMetadata {
-        let values = try url.resourceValues(forKeys: resourceKeys)
-        var info = stat()
-        let status = url.path.withCString { lstat($0, &info) }
-        if status != 0 {
-            throw POSIXError(.init(rawValue: errno) ?? .EIO)
+    static func read(url: URL, canonicalPath: String? = nil, statInfo: stat? = nil) throws -> FileMetadata {
+        let info: stat
+        if let statInfo {
+            info = statInfo
+        } else {
+            var queried = stat()
+            let status = url.path.withCString { lstat($0, &queried) }
+            if status != 0 {
+                throw POSIXError(.init(rawValue: errno) ?? .EIO)
+            }
+            info = queried
         }
 
+        let values = try url.resourceValues(forKeys: resourceKeys)
+        let modeType = info.st_mode & S_IFMT
+        let logicalSize = Int64(info.st_size)
+        let statAllocated = Int64(info.st_blocks) * 512
+        let allocatedSize = values.totalFileAllocatedSize.map(Int64.init) ?? max(statAllocated, logicalSize)
+
         return FileMetadata(
-            path: PathNormalizer.canonical(url.path),
-            logicalSize: Int64(values.fileSize ?? 0),
-            allocatedSize: Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0),
-            volumeIdentifier: stringify(values.volumeIdentifier),
-            fileResourceIdentifier: stringify(values.fileResourceIdentifier),
-            linkCount: values.linkCount ?? 1,
+            path: canonicalPath ?? PathNormalizer.canonical(url.path),
+            logicalSize: logicalSize,
+            allocatedSize: allocatedSize,
+            volumeIdentifier: String(info.st_dev),
+            fileResourceIdentifier: String(info.st_ino),
+            linkCount: Int(info.st_nlink),
             fileContentIdentifier: values.fileContentIdentifier.map { Int64($0) },
-            isDirectory: values.isDirectory ?? false,
-            isRegularFile: values.isRegularFile ?? false,
-            isSymbolicLink: values.isSymbolicLink ?? false,
+            isDirectory: modeType == S_IFDIR,
+            isRegularFile: modeType == S_IFREG,
+            isSymbolicLink: modeType == S_IFLNK,
             bsdFlags: info.st_flags,
             resourceValues: values
         )
-    }
-
-    static func stringify(_ value: (any NSCopying & NSSecureCoding & NSObjectProtocol)?) -> String {
-        guard let value else { return "" }
-        if let data = try? NSKeyedArchiver.archivedData(withRootObject: value, requiringSecureCoding: false) {
-            return data.base64EncodedString()
-        }
-        return String(describing: value)
     }
 }

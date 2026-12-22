@@ -23,8 +23,12 @@ enum CleanStorageCLI {
     }
 
     private static let usage = """
-    usage: cleanstorage scan <path> [--json]
-           cleanstorage trash <path>
+    usage: cleanstorage scan <path> [--type <kinds>] [--json]
+           cleanstorage trash <path> [--type <kinds>]
+
+      --type <kinds>   按文件类型分类扫描，逗号分隔，可选：
+                       image, video, audio, document, archive, other, media, all
+                       （也支持中文：图片, 视频, 音频, 文档, 压缩包, 其他, 多媒体, 全部）
 
     """
 
@@ -36,21 +40,25 @@ enum CleanStorageCLI {
 
         let path = arguments[0]
         let extras = Array(arguments.dropFirst())
-        let wantsJSON = extras.contains("--json")
-        if extras.contains(where: { $0 != "--json" }) {
-            writeError(usage)
-            exit(1)
+        let options: CLIOptions
+        do {
+            options = try parseOptions(extras, allowJSON: true)
+        } catch {
+            fail(error, action: "scan")
         }
 
         let cancellation = ScanCancellation()
         let signalSource = makeInterruptSource(cancellation)
 
         do {
-            let result = try ScanEngine(cancellation: cancellation).scan(path: path)
+            let result = try ScanEngine(cancellation: cancellation).scan(
+                path: path,
+                includedKinds: options.includedKinds
+            )
             if cancellation.isCancelled {
                 exit(2)
             }
-            let output = wantsJSON ? try ScanReport.json(result) : ScanReport.text(result)
+            let output = options.wantsJSON ? try ScanReport.json(result) : ScanReport.text(result)
             print(output)
             _ = signalSource
             exit(0)
@@ -60,17 +68,28 @@ enum CleanStorageCLI {
     }
 
     private static func runTrash(arguments: [String]) {
-        guard arguments.count == 1 else {
+        guard arguments.count >= 1 else {
             writeError(usage)
             exit(1)
         }
 
         let path = arguments[0]
+        let extras = Array(arguments.dropFirst())
+        let options: CLIOptions
+        do {
+            options = try parseOptions(extras, allowJSON: false)
+        } catch {
+            fail(error, action: "trash")
+        }
+
         let cancellation = ScanCancellation()
         let signalSource = makeInterruptSource(cancellation)
 
         do {
-            let snapshot = try ScanEngine(cancellation: cancellation).scanWithRecords(path: path)
+            let snapshot = try ScanEngine(cancellation: cancellation).scanWithRecords(
+                path: path,
+                includedKinds: options.includedKinds
+            )
             if cancellation.isCancelled {
                 exit(2)
             }
@@ -104,6 +123,44 @@ enum CleanStorageCLI {
         } catch {
             fail(error, action: "trash")
         }
+    }
+
+    private struct CLIOptions {
+        var wantsJSON: Bool = false
+        var includedKinds: Set<FileKind>?
+    }
+
+    private static func parseOptions(_ arguments: [String], allowJSON: Bool) throws -> CLIOptions {
+        var options = CLIOptions()
+        var index = 0
+        while index < arguments.count {
+            let arg = arguments[index]
+            if allowJSON && arg == "--json" {
+                options.wantsJSON = true
+                index += 1
+            } else if arg == "--type" || arg == "--types" {
+                guard index + 1 < arguments.count else {
+                    throw ScanFailure.invalidInput("参数 \(arg) 缺少类型值（如 image,video,audio）")
+                }
+                let parsed = try FileKind.parseList(arguments[index + 1])
+                options.includedKinds = (options.includedKinds ?? []).union(parsed)
+                index += 2
+            } else if arg.hasPrefix("--type=") {
+                let value = String(arg.dropFirst("--type=".count))
+                let parsed = try FileKind.parseList(value)
+                options.includedKinds = (options.includedKinds ?? []).union(parsed)
+                index += 1
+            } else if arg.hasPrefix("--types=") {
+                let value = String(arg.dropFirst("--types=".count))
+                let parsed = try FileKind.parseList(value)
+                options.includedKinds = (options.includedKinds ?? []).union(parsed)
+                index += 1
+            } else {
+                writeError(usage)
+                exit(1)
+            }
+        }
+        return options
     }
 
     private static func makeInterruptSource(_ cancellation: ScanCancellation) -> DispatchSourceSignal {

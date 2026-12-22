@@ -8,6 +8,52 @@ public enum FileKind: String, Equatable, Hashable, Codable, Sendable, CaseIterab
     case document
     case archive
     case other
+
+    public static let mediaKinds: Set<FileKind> = [.image, .video, .audio]
+
+    public static func parse(_ token: String) -> Set<FileKind>? {
+        switch token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "all", "全部":
+            return Set(allCases)
+        case "media", "多媒体":
+            return mediaKinds
+        case "image", "images", "img", "photo", "图片":
+            return [.image]
+        case "video", "videos", "movie", "视频":
+            return [.video]
+        case "audio", "audios", "music", "sound", "音频":
+            return [.audio]
+        case "document", "documents", "doc", "docs", "文档":
+            return [.document]
+        case "archive", "archives", "zip", "压缩包":
+            return [.archive]
+        case "other", "others", "其他":
+            return [.other]
+        default:
+            return nil
+        }
+    }
+
+    public static func parseList(_ value: String) throws -> Set<FileKind> {
+        let separators = CharacterSet(charactersIn: ",，")
+        let tokens = value
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        guard !tokens.isEmpty else {
+            throw ScanFailure.invalidInput("请指定至少一个文件类型（如 image,video,audio）")
+        }
+
+        var kinds: Set<FileKind> = []
+        for token in tokens {
+            guard let parsed = parse(token) else {
+                throw ScanFailure.invalidInput("不支持的文件类型：\(token)（可选：image, video, audio, document, archive, other, media, all）")
+            }
+            kinds.formUnion(parsed)
+        }
+        return kinds
+    }
 }
 
 public enum FileContentPreview: Equatable, Sendable {
@@ -39,7 +85,7 @@ public struct FileContentAnalysis: Equatable, Sendable {
     }
 }
 
-public struct FileKindSummary: Equatable, Sendable {
+public struct FileKindSummary: Equatable, Codable, Sendable {
     public var kind: FileKind
     public var fileCount: Int
     public var totalBytes: Int64
@@ -181,11 +227,11 @@ public enum FileContentAnalyzer {
 
     private static func fallbackKind(forExtension ext: String) -> FileKind {
         switch ext.lowercased() {
-        case "jpg", "jpeg", "png", "gif", "webp", "heic", "tif", "tiff", "bmp", "raw":
+        case "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "svg", "ico", "tif", "tiff", "bmp", "raw", "dng", "cr2", "nef", "arw":
             return .image
-        case "mp4", "mov", "m4v", "avi", "mkv", "webm":
+        case "mp4", "mov", "m4v", "avi", "mkv", "webm", "flv", "wmv", "ts", "mpg", "mpeg", "3gp":
             return .video
-        case "mp3", "aac", "wav", "flac", "m4a", "aiff", "aif":
+        case "mp3", "aac", "wav", "flac", "m4a", "aiff", "aif", "ogg", "opus", "wma", "alac", "ape", "amr":
             return .audio
         case "pdf", "txt", "md", "rtf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "json", "xml", "html":
             return .document

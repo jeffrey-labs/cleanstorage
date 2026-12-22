@@ -181,6 +181,10 @@ final class CleanStorageSessionTests: XCTestCase {
 
         session.selectFile("/tmp/docs/a.txt")
         XCTAssertEqual(session.selectedFilePath, "/tmp/docs/a.txt")
+        let deadline = Date().addingTimeInterval(1)
+        while session.selectedFileAnalysis == nil, Date() < deadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
         XCTAssertEqual(session.selectedFileAnalysis?.path, "/tmp/docs/a.txt")
         XCTAssertEqual(session.selectedFileAnalysis?.kind, .document)
     }
@@ -204,6 +208,23 @@ final class CleanStorageSessionTests: XCTestCase {
         XCTAssertEqual(session.plan?.pending.map(\.path), ["/tmp/docs/b.txt"])
         XCTAssertEqual(session.plan?.kept.map(\.path), ["/tmp/docs/a.txt"])
         XCTAssertTrue(session.canTrash)
+        XCTAssertEqual(session.duplicateFileCount, 2)
+        XCTAssertEqual(session.resultFiles.count, 3)
+    }
+
+    func testSelectedReclaimableBytesFollowCheckboxSelection() async {
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .duplicatesWithUnique),
+            trasher: FakeTrasher()
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+
+        XCTAssertEqual(session.selectedReclaimableBytes, 4096)
+
+        session.setTrashSelection("/tmp/docs/b.txt", selected: false)
+        XCTAssertEqual(session.selectedReclaimableBytes, 0)
+        XCTAssertEqual(session.duplicateFileCount, 2)
     }
 
     func testUncheckingDuplicateExtraRemovesItFromPendingTrash() async {
@@ -333,6 +354,47 @@ final class CleanStorageSessionTests: XCTestCase {
         XCTAssertEqual(session.snapshot?.result.groups.count, 1)
         XCTAssertEqual(session.plan?.pending.count, 1)
         XCTAssertGreaterThan(session.snapshot?.result.reclaimableBytes ?? 0, 0)
+    }
+
+    func testSelectingScanKindsFiltersLiveScanAndResultView() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cleanstorage-kinds-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("same-img".utf8).write(to: dir.appendingPathComponent("a.png"))
+        try Data("same-img".utf8).write(to: dir.appendingPathComponent("b.png"))
+        try Data("same-vid".utf8).write(to: dir.appendingPathComponent("a.mp4"))
+        try Data("same-vid".utf8).write(to: dir.appendingPathComponent("b.mp4"))
+        try Data("same-aud".utf8).write(to: dir.appendingPathComponent("a.mp3"))
+        try Data("same-doc".utf8).write(to: dir.appendingPathComponent("a.txt"))
+        try Data("same-doc".utf8).write(to: dir.appendingPathComponent("b.txt"))
+
+        let session = CleanStorageSession()
+        session.selectPath(dir.path)
+
+        session.selectOnlyScanKinds([])
+        XCTAssertFalse(session.canScan)
+
+        session.selectOnlyScanKinds(FileKind.mediaKinds)
+        XCTAssertTrue(session.canScan)
+        XCTAssertTrue(session.isMediaScanKindsSelected)
+
+        await session.scan()
+
+        XCTAssertEqual(session.phase, .results)
+        XCTAssertEqual(session.resultFiles.count, 5)
+        XCTAssertEqual(session.snapshot?.result.groups.count, 2)
+        XCTAssertFalse(session.resultFiles.contains { $0.path.hasSuffix(".txt") })
+
+        session.setResultKindFilter(.audio)
+        XCTAssertEqual(session.filteredResultFiles.count, 1)
+        XCTAssertTrue(session.filteredResultFiles[0].path.hasSuffix("a.mp3"))
+
+        session.setResultKindFilter(.video)
+        XCTAssertEqual(session.filteredResultFiles.count, 2)
+
+        session.setResultKindFilter(nil)
+        XCTAssertEqual(session.filteredResultFiles.count, 5)
     }
 }
 

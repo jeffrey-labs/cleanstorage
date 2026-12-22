@@ -7,8 +7,9 @@ struct FileAnalysisView: View {
     @Bindable var session: CleanStorageSession
 
     var body: some View {
-        let records = session.snapshot?.records ?? []
-        if records.isEmpty {
+        let allRecords = session.resultFiles
+        let records = session.filteredResultFiles
+        if allRecords.isEmpty {
             ContentUnavailableView(
                 "没有可分析的文件",
                 systemImage: "doc.text.magnifyingglass",
@@ -26,7 +27,7 @@ struct FileAnalysisView: View {
                                 .frame(width: 16, height: 16)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(URL(fileURLWithPath: record.path).lastPathComponent)
-                                Text(DisplayText.fileKind(FileContentAnalyzer.kind(for: record.path)))
+                                Text(DisplayText.fileKind(session.fileKind(for: record.path)))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -62,19 +63,68 @@ struct FileAnalysisView: View {
     private var summaryStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 12) {
-                ForEach(session.contentSummary, id: \.kind) { item in
+                Button {
+                    session.setResultKindFilter(nil)
+                } label: {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(DisplayText.fileKind(item.kind))
+                        Label("全部", systemImage: "square.grid.2x2")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text("\(item.fileCount)")
+                        Text("\(session.resultFiles.count)")
                             .font(.title3.monospacedDigit())
-                        Text(ByteFormat.string(item.totalBytes))
+                        Text(ByteFormat.string(session.contentSummary.reduce(Int64(0)) { $0 + $1.totalBytes }))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     .padding(10)
-                    .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 8))
+                    .background(
+                        session.activeResultKindFilter == nil
+                            ? Color.accentColor.opacity(0.16)
+                            : Color.secondary.opacity(0.1),
+                        in: RoundedRectangle(cornerRadius: 8)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .strokeBorder(
+                                session.activeResultKindFilter == nil ? Color.accentColor.opacity(0.5) : Color.clear,
+                                lineWidth: 1
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+
+                ForEach(session.contentSummary, id: \.kind) { item in
+                    let isSelected = session.activeResultKindFilter == item.kind
+                    Button {
+                        session.setResultKindFilter(isSelected ? nil : item.kind)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label(
+                                DisplayText.fileKind(item.kind),
+                                systemImage: DisplayText.fileKindIcon(item.kind)
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            Text("\(item.fileCount)")
+                                .font(.title3.monospacedDigit())
+                            Text(ByteFormat.string(item.totalBytes))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(10)
+                        .background(
+                            isSelected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.1),
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .strokeBorder(
+                                    isSelected ? Color.accentColor.opacity(0.5) : Color.clear,
+                                    lineWidth: 1
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
                 }
             }
             .padding(12)

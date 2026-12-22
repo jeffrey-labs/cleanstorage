@@ -38,12 +38,18 @@ struct DetailView: View {
             ContentUnavailableView {
                 Label("准备扫描", systemImage: "magnifyingglass")
             } description: {
-                Text(session.selectedPath ?? "")
+                VStack(spacing: 4) {
+                    Text(session.selectedPath ?? "")
+                    Text("扫描类型：\(DisplayText.scanKindsSummary(session.selectedScanKinds))")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
             } actions: {
                 Button("开始扫描") {
                     Task { await session.scan() }
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(!session.canScan)
                 Button("更换文件夹", action: chooseFolder)
             }
         }
@@ -54,10 +60,15 @@ struct DetailView: View {
         return VStack(alignment: .leading, spacing: 16) {
             Text(progress.map { DisplayText.scanStage($0.stage) } ?? "正在扫描重复文件")
                 .font(.title3)
-            Text(session.selectedPath ?? "")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(session.selectedPath ?? "")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                Text("扫描类型：\(DisplayText.scanKindsSummary(session.selectedScanKinds))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             if let progress, !progress.isIndeterminate {
                 ProgressView(value: progress.fractionCompleted)
@@ -151,16 +162,22 @@ private struct ScanResultFileList: View {
     @Bindable var session: CleanStorageSession
 
     var body: some View {
-        let files = session.resultFiles
-        if files.isEmpty {
+        let allFiles = session.resultFiles
+        let files = session.filteredResultFiles
+        if allFiles.isEmpty {
             ContentUnavailableView(
                 "没有扫描到文件",
                 systemImage: "checkmark.seal",
-                description: Text("这个位置里没有可列出的文件。")
+                description: Text("当前筛选类型（\(DisplayText.scanKindsSummary(session.selectedScanKinds))）下没有可列出的文件。")
             )
         } else {
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 0) {
+                    if session.contentSummary.count > 1 || session.activeResultKindFilter != nil {
+                        ResultKindFilterBar(session: session)
+                        Divider()
+                    }
+
                     if session.snapshot?.result.groups.isEmpty == true {
                         Text("没有发现内容完全相同的文件。勾选框仅用于选择要移到废纸篓的重复副本。")
                             .font(.callout)
@@ -180,6 +197,7 @@ private struct ScanResultFileList: View {
                     List(files, id: \.path) { file in
                         FileRow(
                             path: file.path,
+                            kindText: DisplayText.fileKind(session.fileKind(for: file.path)),
                             sizeText: ByteFormat.string(file.allocatedSize),
                             role: session.role(for: file.path),
                             isSelected: session.selectedFilePath == file.path,
@@ -207,8 +225,76 @@ private struct ScanResultFileList: View {
     }
 }
 
+private struct ResultKindFilterBar: View {
+    @Bindable var session: CleanStorageSession
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                KindFilterChip(
+                    title: "全部",
+                    count: session.resultFiles.count,
+                    systemImage: "square.grid.2x2",
+                    isSelected: session.activeResultKindFilter == nil
+                ) {
+                    session.setResultKindFilter(nil)
+                }
+
+                ForEach(session.contentSummary, id: \.kind) { item in
+                    KindFilterChip(
+                        title: DisplayText.fileKind(item.kind),
+                        count: item.fileCount,
+                        systemImage: DisplayText.fileKindIcon(item.kind),
+                        isSelected: session.activeResultKindFilter == item.kind
+                    ) {
+                        session.setResultKindFilter(
+                            session.activeResultKindFilter == item.kind ? nil : item.kind
+                        )
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+    }
+}
+
+private struct KindFilterChip: View {
+    var title: String
+    var count: Int
+    var systemImage: String
+    var isSelected: Bool
+    var action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: systemImage)
+                    .font(.caption)
+                Text(title)
+                Text("\(count)")
+                    .foregroundStyle(isSelected ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                    .monospacedDigit()
+            }
+            .font(.caption.weight(isSelected ? .semibold : .regular))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.5) : Color.clear, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 private struct FileRow: View {
     var path: String
+    var kindText: String
     var sizeText: String
     var role: FileRole
     var isSelected: Bool = false
@@ -238,6 +324,9 @@ private struct FileRow: View {
                         .lineLimit(2)
                 }
                 Spacer()
+                Text(kindText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Text(sizeText)
                     .font(.caption)
                     .foregroundStyle(.secondary)

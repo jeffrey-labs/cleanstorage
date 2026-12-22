@@ -92,19 +92,22 @@ public struct ScanResult: Equatable, Codable, Sendable {
     public var dataless: [DatalessItem]
     public var reclaimableBytes: Int64
     public var scannedFileCount: Int
+    public var kindSummary: [FileKindSummary]
 
     public init(
         groups: [DuplicateGroup],
         skipped: [SkippedItem],
         dataless: [DatalessItem],
         reclaimableBytes: Int64,
-        scannedFileCount: Int
+        scannedFileCount: Int,
+        kindSummary: [FileKindSummary] = []
     ) {
         self.groups = groups
         self.skipped = skipped
         self.dataless = dataless
         self.reclaimableBytes = reclaimableBytes
         self.scannedFileCount = scannedFileCount
+        self.kindSummary = kindSummary
     }
 }
 

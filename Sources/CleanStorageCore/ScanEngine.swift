@@ -22,16 +22,20 @@ public struct ScanEngine: Sendable {
         self.cancellation = cancellation
     }
 
-    public func scan(path: String) throws -> ScanResult {
-        try scanWithRecords(path: path).result
+    public func scan(path: String, includedKinds: Set<FileKind>? = nil) throws -> ScanResult {
+        try scanWithRecords(path: path, includedKinds: includedKinds).result
     }
 
-    public func scanWithRecords(path: String) throws -> ScanSnapshot {
-        try scanWithRecords(path: path, progress: nil)
-    }
-
-    public func scanWithRecords(path: String, progress: ScanProgressHandler?) throws -> ScanSnapshot {
+    public func scanWithRecords(
+        path: String,
+        includedKinds: Set<FileKind>? = nil,
+        progress: ScanProgressHandler? = nil
+    ) throws -> ScanSnapshot {
         try cancellation.throwIfCancelled()
+
+        if let includedKinds, includedKinds.isEmpty {
+            throw ScanFailure.invalidInput("至少选择一个文件类型")
+        }
 
         progress?(
             ScanProgress(
@@ -46,7 +50,7 @@ public struct ScanEngine: Sendable {
         let enumeration = try FileEnumerator(
             datalessDetector: datalessDetector,
             cancellation: cancellation
-        ).enumerate(path: path, progress: progress)
+        ).enumerate(path: path, includedKinds: includedKinds, progress: progress)
 
         progress?(
             ScanProgress(
@@ -76,12 +80,14 @@ public struct ScanEngine: Sendable {
         let skipped = (enumeration.skipped + duplicates.skipped).sorted { $0.path < $1.path }
         let reclaimable = groups.reduce(Int64(0)) { $0 + $1.reclaimableBytes }
 
+        let kindSummary = FileContentAnalyzer.summarize(records: enumeration.files)
         let result = ScanResult(
             groups: groups,
             skipped: skipped,
             dataless: enumeration.dataless,
             reclaimableBytes: reclaimable,
-            scannedFileCount: enumeration.files.count
+            scannedFileCount: enumeration.files.count,
+            kindSummary: kindSummary
         )
 
         progress?(

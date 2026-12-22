@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct FileEnumerator: Sendable {
@@ -12,15 +13,38 @@ public struct FileEnumerator: Sendable {
         self.cancellation = cancellation
     }
 
-    public func enumerate(path: String) throws -> EnumerationResult {
-        try enumerate(path: path, progress: nil)
-    }
-
-    public func enumerate(path: String, progress: ScanProgressHandler?) throws -> EnumerationResult {
+    public func enumerate(
+        path: String,
+        includedKinds: Set<FileKind>? = nil,
+        progress: ScanProgressHandler? = nil
+    ) throws -> EnumerationResult {
         try cancellation.throwIfCancelled()
 
-        let root = URL(fileURLWithPath: PathNormalizer.canonical(path))
+        let requested = path
         var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: requested, isDirectory: &isDirectory)
+            || PathGuard.isSymbolicLink(requested)
+        else {
+            throw ScanFailure.pathNotFound(path)
+        }
+
+        if PathGuard.traversesSymbolicLink(requested) {
+            return EnumerationResult(
+                files: [],
+                skipped: [SkippedItem(path: PathGuard.listingPath(requested), reason: "symlink")],
+                dataless: []
+            )
+        }
+
+        if PathGuard.isInsidePackageOrRepository(requested) {
+            return EnumerationResult(
+                files: [],
+                skipped: [SkippedItem(path: PathGuard.listingPath(requested), reason: "package")],
+                dataless: []
+            )
+        }
+
+        let root = URL(fileURLWithPath: PathNormalizer.canonical(requested))
         guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory) else {
             throw ScanFailure.pathNotFound(path)
         }
@@ -43,6 +67,10 @@ public struct FileEnumerator: Sendable {
 
         try walk(
             url: root,
+            canonicalPath: root.path,
+            rootPath: root.path,
+            isRootEntry: true,
+            includedKinds: includedKinds,
             files: &files,
             skipped: &skipped,
             dataless: &dataless,
@@ -59,6 +87,10 @@ public struct FileEnumerator: Sendable {
 
     private func walk(
         url: URL,
+        canonicalPath: String,
+        rootPath: String,
+        isRootEntry: Bool,
+        includedKinds: Set<FileKind>?,
         files: inout [FileRecord],
         skipped: inout [SkippedItem],
         dataless: inout [DatalessItem],
@@ -68,33 +100,26 @@ public struct FileEnumerator: Sendable {
     ) throws {
         try cancellation.throwIfCancelled()
 
-        let metadata: FileMetadata
-        do {
-            metadata = try FileMetadataReader.read(url: url)
-        } catch {
-            skipped.append(SkippedItem(path: PathNormalizer.canonical(url.path), reason: "unreadable"))
+        if !isRootEntry && PathGuard.isPackageOrRepositoryComponent(url.lastPathComponent) {
+            skipped.append(SkippedItem(path: canonicalPath, reason: "package"))
             return
         }
 
-        if metadata.isSymbolicLink {
-            guard let targetPath = PathNormalizer.resolvedExistingPath(url.path) else {
-                skipped.append(SkippedItem(path: PathNormalizer.canonical(url.path), reason: "brokenSymlink"))
-                return
-            }
-            try walk(
-                url: URL(fileURLWithPath: targetPath),
-                files: &files,
-                skipped: &skipped,
-                dataless: &dataless,
-                visitedDirectories: &visitedDirectories,
-                recordedFilePaths: &recordedFilePaths,
-                progress: progress
-            )
+        var info = stat()
+        let statStatus = canonicalPath.withCString { lstat($0, &info) }
+        if statStatus != 0 {
+            skipped.append(SkippedItem(path: canonicalPath, reason: "unreadable"))
             return
         }
 
-        if metadata.isDirectory {
-            let identity = metadata.volumeIdentifier + "|" + metadata.fileResourceIdentifier
+        let modeType = info.st_mode & S_IFMT
+        if modeType == S_IFLNK {
+            skipped.append(SkippedItem(path: canonicalPath, reason: "symlink"))
+            return
+        }
+
+        if modeType == S_IFDIR {
+            let identity = "\(info.st_dev)|\(info.st_ino)"
             if visitedDirectories.contains(identity) {
                 return
             }
@@ -108,13 +133,19 @@ public struct FileEnumerator: Sendable {
                     options: []
                 )
             } catch {
-                skipped.append(SkippedItem(path: PathNormalizer.canonical(url.path), reason: "unreadable"))
+                skipped.append(SkippedItem(path: canonicalPath, reason: "unreadable"))
                 return
             }
 
-            for child in children.sorted(by: { $0.path < $1.path }) {
+            let prefix = canonicalPath == "/" ? "/" : canonicalPath + "/"
+            for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let childPath = prefix + child.lastPathComponent
                 try walk(
                     url: child,
+                    canonicalPath: childPath,
+                    rootPath: rootPath,
+                    isRootEntry: false,
+                    includedKinds: includedKinds,
                     files: &files,
                     skipped: &skipped,
                     dataless: &dataless,
@@ -126,11 +157,24 @@ public struct FileEnumerator: Sendable {
             return
         }
 
-        guard metadata.isRegularFile else {
+        guard modeType == S_IFREG else {
             return
         }
 
-        if recordedFilePaths.contains(metadata.path) {
+        if recordedFilePaths.contains(canonicalPath) {
+            return
+        }
+
+        if let includedKinds, !includedKinds.contains(FileContentAnalyzer.kind(for: canonicalPath)) {
+            recordedFilePaths.insert(canonicalPath)
+            return
+        }
+
+        let metadata: FileMetadata
+        do {
+            metadata = try FileMetadataReader.read(url: url, canonicalPath: canonicalPath, statInfo: info)
+        } catch {
+            skipped.append(SkippedItem(path: canonicalPath, reason: "unreadable"))
             return
         }
 
@@ -145,7 +189,7 @@ public struct FileEnumerator: Sendable {
             return
         }
 
-        if !FileManager.default.isReadableFile(atPath: metadata.path) {
+        if metadata.path.withCString({ access($0, R_OK) }) != 0 {
             skipped.append(SkippedItem(path: metadata.path, reason: "permissionDenied"))
             return
         }

@@ -4,6 +4,9 @@ public enum SpaceAccountant {
     public static func apply(groups: [DuplicateGroup], records: [FileRecord]) -> [DuplicateGroup] {
         let recordsByPath = Dictionary(uniqueKeysWithValues: records.map { ($0.path, $0) })
 
+        let scannedLinkCounts = Dictionary(grouping: records, by: \.fileResourceIdentifier)
+            .mapValues(\.count)
+
         return groups.map { group in
             var group = group
             let sortedFiles = group.files.sorted { $0.path < $1.path }
@@ -14,9 +17,12 @@ public enum SpaceAccountant {
 
             for file in sortedFiles {
                 guard let record = recordsByPath[file.path] else { continue }
+                if PathGuard.isProtected(record.path) {
+                    continue
+                }
                 let key = storageKey(for: record)
                 if objects[key] == nil {
-                    objects[key] = record.allocatedSize
+                    objects[key] = reclaimableSize(for: record, scannedLinkCounts: scannedLinkCounts)
                     orderedKeys.append(key)
                 }
             }
@@ -35,5 +41,33 @@ public enum SpaceAccountant {
             return "clone|\(record.volumeIdentifier)|\(contentID)"
         }
         return "file|\(record.volumeIdentifier)|\(record.fileResourceIdentifier)"
+    }
+
+    public static func scannedLinkCounts(for records: [FileRecord]) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        counts.reserveCapacity(records.count)
+        for record in records {
+            counts[record.fileResourceIdentifier, default: 0] += 1
+        }
+        return counts
+    }
+
+    public static func reclaimableAllocatedSize(
+        for record: FileRecord,
+        among records: [FileRecord]
+    ) -> Int64 {
+        let scanned = records.filter { $0.fileResourceIdentifier == record.fileResourceIdentifier }.count
+        return reclaimableSize(for: record, scannedLinkCounts: [record.fileResourceIdentifier: scanned])
+    }
+
+    public static func reclaimableSize(
+        for record: FileRecord,
+        scannedLinkCounts: [String: Int]
+    ) -> Int64 {
+        let scanned = scannedLinkCounts[record.fileResourceIdentifier] ?? 1
+        if record.linkCount > scanned {
+            return 0
+        }
+        return record.allocatedSize
     }
 }

@@ -1,3 +1,4 @@
+import CleanStorageCore
 import CleanStorageUI
 import SwiftUI
 
@@ -25,6 +26,42 @@ struct SidebarView: View {
                 }
             }
 
+            Section("扫描类型") {
+                HStack(spacing: 8) {
+                    Button("全部") {
+                        session.selectAllScanKinds()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(session.isBusy || session.isAllScanKindsSelected)
+
+                    Button("音视频图片") {
+                        session.selectOnlyScanKinds(FileKind.mediaKinds)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(session.isBusy || session.isMediaScanKindsSelected)
+                }
+                .padding(.vertical, 2)
+
+                ForEach(FileKind.allCases, id: \.self) { kind in
+                    Toggle(isOn: scanKindBinding(for: kind)) {
+                        Label(
+                            DisplayText.fileKind(kind),
+                            systemImage: DisplayText.fileKindIcon(kind)
+                        )
+                    }
+                    .toggleStyle(.checkbox)
+                    .disabled(session.isBusy)
+                }
+
+                if session.selectedScanKinds.isEmpty {
+                    Text("请至少选择一种文件类型")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            }
+
             Section("结果") {
                 ForEach(SidebarSection.allCases) { item in
                     Label {
@@ -46,7 +83,7 @@ struct SidebarView: View {
                 Section("统计") {
                     StatRow(title: "已扫描文件", value: "\(result.scannedFileCount)")
                     StatRow(title: "重复组", value: "\(result.groups.count)")
-                    StatRow(title: "可释放空间", value: ByteFormat.string(result.reclaimableBytes))
+                    StatRow(title: "可释放空间", value: ByteFormat.string(session.selectedReclaimableBytes))
                     if let pending = session.plan?.pending.count {
                         StatRow(title: "待移到废纸篓", value: "\(pending)")
                     }
@@ -75,7 +112,7 @@ struct SidebarView: View {
         }
         switch section {
         case .duplicates:
-            return "\(session.resultFiles.count)"
+            return "\(session.duplicateFileCount)"
         case .analysis:
             return "\(result.scannedFileCount)"
         case .skipped:
@@ -85,10 +122,23 @@ struct SidebarView: View {
         }
     }
 
+    private func scanKindBinding(for kind: FileKind) -> Binding<Bool> {
+        Binding(
+            get: { session.isScanKindSelected(kind) },
+            set: { session.setScanKind(kind, selected: $0) }
+        )
+    }
+
     private var statusText: String {
         switch session.phase {
         case .idle:
-            return session.selectedPath == nil ? "先选择文件夹，再开始扫描。" : "已选择文件夹，可以开始扫描。"
+            if session.selectedPath == nil {
+                return "先选择文件夹，再开始扫描。"
+            }
+            if session.selectedScanKinds.isEmpty {
+                return "请至少选择一种要扫描的文件类型。"
+            }
+            return "已选择文件夹，将扫描：\(DisplayText.scanKindsSummary(session.selectedScanKinds))。"
         case .scanning:
             if let progress = session.scanProgress {
                 return DisplayText.scanStage(progress.stage)

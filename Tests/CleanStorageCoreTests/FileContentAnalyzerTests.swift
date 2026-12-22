@@ -66,6 +66,18 @@ final class FileContentAnalyzerTests: XCTestCase {
         XCTAssertEqual(analysis.preview, .unavailable("文件已不存在"))
     }
 
+    func testParsesFileKindListsInEnglishAndChinese() throws {
+        XCTAssertEqual(try FileKind.parseList("image,video,audio"), [.image, .video, .audio])
+        XCTAssertEqual(try FileKind.parseList("图片，视频，音频"), [.image, .video, .audio])
+        XCTAssertEqual(try FileKind.parseList("media"), FileKind.mediaKinds)
+        XCTAssertEqual(try FileKind.parseList("全部"), Set(FileKind.allCases))
+        XCTAssertThrowsError(try FileKind.parseList("unknown-kind")) { error in
+            guard case ScanFailure.invalidInput = error else {
+                return XCTFail("expected invalidInput, got \(error)")
+            }
+        }
+    }
+
     private func record(path: String, size: Int64) -> FileRecord {
         FileRecord(
             path: path,

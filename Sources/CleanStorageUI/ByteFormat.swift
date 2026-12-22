@@ -61,6 +61,34 @@ public enum DisplayText {
         }
     }
 
+    public static func fileKindIcon(_ kind: FileKind) -> String {
+        switch kind {
+        case .image:
+            return "photo"
+        case .video:
+            return "film"
+        case .audio:
+            return "music.note"
+        case .document:
+            return "doc.text"
+        case .archive:
+            return "archivebox"
+        case .other:
+            return "doc"
+        }
+    }
+
+    public static func scanKindsSummary(_ kinds: Set<FileKind>) -> String {
+        if kinds.isEmpty {
+            return "未选择类型"
+        }
+        if kinds.count == FileKind.allCases.count {
+            return "全部类型"
+        }
+        let ordered = FileKind.allCases.filter { kinds.contains($0) }
+        return ordered.map(fileKind).joined(separator: "、")
+    }
+
     public static func scanStage(_ stage: ScanStage) -> String {
         switch stage {
         case .enumerating:

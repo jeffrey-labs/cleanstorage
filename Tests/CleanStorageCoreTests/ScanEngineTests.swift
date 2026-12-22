@@ -30,6 +30,26 @@ final class ScanEngineTests: XCTestCase {
         XCTAssertEqual(result.reclaimableBytes, 0)
     }
 
+    func testHardLinkOutsideScanRootDoesNotCountAsReclaimable() throws {
+        let scanRoot = try TestSupport.makeTempDirectory()
+        let outside = try TestSupport.makeTempDirectory()
+        defer {
+            try? FileManager.default.removeItem(at: scanRoot)
+            try? FileManager.default.removeItem(at: outside)
+        }
+
+        let inside = scanRoot.appendingPathComponent("inside.txt")
+        let copy = scanRoot.appendingPathComponent("copy.txt")
+        let outsideLink = outside.appendingPathComponent("outside.txt")
+        try TestSupport.write(inside, string: "linked-body")
+        try FileManager.default.linkItem(at: inside, to: outsideLink)
+        try TestSupport.write(copy, string: "linked-body")
+
+        let result = try ScanEngine().scan(path: scanRoot.path)
+        XCTAssertEqual(result.groups.count, 1)
+        XCTAssertEqual(result.reclaimableBytes, 0)
+    }
+
     func testCloneCopyDoesNotDoubleCountWhenIdentifiersMatch() throws {
         let dir = try TestSupport.makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -77,6 +97,37 @@ final class ScanEngineTests: XCTestCase {
         cancellation.cancel()
         XCTAssertThrowsError(try ScanEngine(cancellation: cancellation).scan(path: dir.path)) { error in
             XCTAssertEqual(error as? ScanFailure, .interrupted)
+        }
+    }
+
+    func testScansOnlyRequestedFileKindsAndReportsKindSummary() throws {
+        let dir = try TestSupport.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try TestSupport.write(dir.appendingPathComponent("photo1.jpg"), string: "img-bytes")
+        try TestSupport.write(dir.appendingPathComponent("photo2.jpg"), string: "img-bytes")
+        try TestSupport.write(dir.appendingPathComponent("song1.mp3"), string: "aud-bytes")
+        try TestSupport.write(dir.appendingPathComponent("song2.mp3"), string: "aud-bytes")
+        try TestSupport.write(dir.appendingPathComponent("clip1.mp4"), string: "vid-bytes")
+        try TestSupport.write(dir.appendingPathComponent("clip2.mp4"), string: "vid-bytes")
+        try TestSupport.write(dir.appendingPathComponent("note1.txt"), string: "doc-bytes")
+        try TestSupport.write(dir.appendingPathComponent("note2.txt"), string: "doc-bytes")
+
+        let result = try ScanEngine().scan(path: dir.path, includedKinds: [.image, .audio])
+        XCTAssertEqual(result.scannedFileCount, 4)
+        XCTAssertEqual(result.groups.count, 2)
+        XCTAssertEqual(Set(result.kindSummary.map(\.kind)), [.image, .audio])
+        let groupedPaths = result.groups.flatMap { $0.files.map(\.path) }
+        XCTAssertFalse(groupedPaths.contains { $0.hasSuffix(".mp4") })
+        XCTAssertFalse(groupedPaths.contains { $0.hasSuffix(".txt") })
+    }
+
+    func testEmptyIncludedKindsThrowsInvalidInput() throws {
+        let dir = try TestSupport.makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        XCTAssertThrowsError(try ScanEngine().scan(path: dir.path, includedKinds: [])) { error in
+            guard case ScanFailure.invalidInput = error else {
+                return XCTFail("expected invalidInput, got \(error)")
+            }
         }
     }
 }

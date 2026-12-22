@@ -37,14 +37,24 @@ if ! command -v swift >/dev/null 2>&1; then
   exit 1
 fi
 
+ORIGINAL_PWD="$(pwd)"
 PACKAGE_DIR="$(resolve_package_dir)"
 cd "${PACKAGE_DIR}"
+
+absolutize() {
+  local value="$1"
+  if [[ "${value}" == /* ]]; then
+    printf '%s\n' "${value}"
+  else
+    printf '%s\n' "${ORIGINAL_PWD}/${value}"
+  fi
+}
 
 echo "项目目录: ${PACKAGE_DIR}"
 
 if [[ $# -eq 0 ]]; then
-  echo "正在构建..."
-  swift build
+  echo "正在构建（Release）..."
+  swift build -c release
   echo
   usage
   exit 0
@@ -55,23 +65,37 @@ case "$1" in
     usage
     ;;
   build)
-    echo "正在构建..."
-    swift build
+    echo "正在构建（Release）..."
+    swift build -c release
     ;;
   test)
     echo "正在运行测试..."
     swift test
     ;;
   app)
-    echo "正在构建图形界面..."
+    echo "正在构建图形界面（Release）..."
     APP_DIR="$("${PACKAGE_DIR}/Scripts/make-app.sh")"
     echo "正在启动: ${APP_DIR}"
     exec open "${APP_DIR}"
     ;;
+  scan|trash)
+    echo "正在构建（Release）..."
+    swift build -c release --product cleanstorage
+    command="$1"
+    shift
+    args=("${command}")
+    if [[ $# -gt 0 ]]; then
+      args+=("$(absolutize "$1")")
+      shift
+      args+=("$@")
+    fi
+    echo "正在启动: cleanstorage ${args[*]}"
+    exec "${PACKAGE_DIR}/.build/release/cleanstorage" "${args[@]}"
+    ;;
   *)
-    echo "正在构建..."
-    swift build
+    echo "正在构建（Release）..."
+    swift build -c release --product cleanstorage
     echo "正在启动: cleanstorage $*"
-    exec swift run cleanstorage "$@"
+    exec "${PACKAGE_DIR}/.build/release/cleanstorage" "$@"
     ;;
 esac
