@@ -2,8 +2,24 @@ import Foundation
 
 public enum TrashPlanner {
     public static func plan(groups: [DuplicateGroup], records: [FileRecord]) -> TrashPlan {
-        let recordsByPath = Dictionary(uniqueKeysWithValues: records.map { ($0.path, $0) })
-        let scannedRecords = records
+        guard !groups.isEmpty else {
+            return TrashPlan(kept: [], pending: [], skipped: [], reclaimableBytes: 0)
+        }
+
+        var neededPaths: Set<String> = []
+        for group in groups {
+            for file in group.files {
+                neededPaths.insert(file.path)
+            }
+        }
+
+        var recordsByPath: [String: FileRecord] = [:]
+        recordsByPath.reserveCapacity(neededPaths.count)
+        for record in records where neededPaths.contains(record.path) {
+            recordsByPath[record.path] = record
+        }
+
+        let linkCounts = SpaceAccountant.scannedLinkCounts(for: records)
         var kept: [TrashItem] = []
         var pending: [TrashItem] = []
         var skipped: [SkippedItem] = []
@@ -49,7 +65,7 @@ public enum TrashPlanner {
                     pending.append(item)
                 }
                 if movedKeys.insert(key).inserted {
-                    reclaimableBytes += SpaceAccountant.reclaimableAllocatedSize(for: record, among: scannedRecords)
+                    reclaimableBytes += SpaceAccountant.reclaimableSize(for: record, scannedLinkCounts: linkCounts)
                 }
             }
         }

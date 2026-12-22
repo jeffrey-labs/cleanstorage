@@ -1,7 +1,20 @@
 import Darwin
 import Foundation
 
+private struct DirectoryIdentity: Hashable {
+    let device: dev_t
+    let inode: ino_t
+}
+
+private struct PendingEntry {
+    let canonicalPath: String
+    let isRootEntry: Bool
+}
+
 public struct FileEnumerator: Sendable {
+    private static let autoreleaseBatchSize = 256
+    private static let resourceKeysArray = Array(FileMetadataReader.resourceKeys)
+
     private let datalessDetector: any DatalessDetecting
     private let cancellation: ScanCancellation
 
@@ -44,16 +57,16 @@ public struct FileEnumerator: Sendable {
             )
         }
 
-        let root = URL(fileURLWithPath: PathNormalizer.canonical(requested))
-        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory) else {
+        let rootPath = PathNormalizer.canonical(requested)
+        guard FileManager.default.fileExists(atPath: rootPath, isDirectory: &isDirectory) else {
             throw ScanFailure.pathNotFound(path)
         }
 
         var files: [FileRecord] = []
         var skipped: [SkippedItem] = []
         var dataless: [DatalessItem] = []
-        var visitedDirectories: Set<String> = []
-        var recordedFilePaths: Set<String> = []
+        var visitedDirectories: Set<DirectoryIdentity> = []
+        var pendingDirs: [PendingEntry] = [PendingEntry(canonicalPath: rootPath, isRootEntry: true)]
 
         progress?(
             ScanProgress(
@@ -61,23 +74,24 @@ public struct FileEnumerator: Sendable {
                 processedCount: 0,
                 totalCount: 0,
                 discoveredFileCount: 0,
-                currentPath: root.path
+                currentPath: rootPath
             )
         )
 
-        try walk(
-            url: root,
-            canonicalPath: root.path,
-            rootPath: root.path,
-            isRootEntry: true,
-            includedKinds: includedKinds,
-            files: &files,
-            skipped: &skipped,
-            dataless: &dataless,
-            visitedDirectories: &visitedDirectories,
-            recordedFilePaths: &recordedFilePaths,
-            progress: progress
-        )
+        while let entry = pendingDirs.popLast() {
+            try autoreleasepool {
+                try processEntry(
+                    entry,
+                    includedKinds: includedKinds,
+                    pendingDirs: &pendingDirs,
+                    files: &files,
+                    skipped: &skipped,
+                    dataless: &dataless,
+                    visitedDirectories: &visitedDirectories,
+                    progress: progress
+                )
+            }
+        }
 
         files.sort { $0.path < $1.path }
         skipped.sort { $0.path < $1.path }
@@ -85,22 +99,22 @@ public struct FileEnumerator: Sendable {
         return EnumerationResult(files: files, skipped: skipped, dataless: dataless)
     }
 
-    private func walk(
-        url: URL,
-        canonicalPath: String,
-        rootPath: String,
-        isRootEntry: Bool,
+    private func processEntry(
+        _ entry: PendingEntry,
         includedKinds: Set<FileKind>?,
+        pendingDirs: inout [PendingEntry],
         files: inout [FileRecord],
         skipped: inout [SkippedItem],
         dataless: inout [DatalessItem],
-        visitedDirectories: inout Set<String>,
-        recordedFilePaths: inout Set<String>,
+        visitedDirectories: inout Set<DirectoryIdentity>,
         progress: ScanProgressHandler?
     ) throws {
         try cancellation.throwIfCancelled()
 
-        if !isRootEntry && PathGuard.isPackageOrRepositoryComponent(url.lastPathComponent) {
+        let canonicalPath = entry.canonicalPath
+        let url = URL(fileURLWithPath: canonicalPath)
+
+        if !entry.isRootEntry && PathGuard.isPackageOrRepositoryComponent(url.lastPathComponent) {
             skipped.append(SkippedItem(path: canonicalPath, reason: "package"))
             return
         }
@@ -119,17 +133,16 @@ public struct FileEnumerator: Sendable {
         }
 
         if modeType == S_IFDIR {
-            let identity = "\(info.st_dev)|\(info.st_ino)"
-            if visitedDirectories.contains(identity) {
+            let identity = DirectoryIdentity(device: info.st_dev, inode: info.st_ino)
+            guard visitedDirectories.insert(identity).inserted else {
                 return
             }
-            visitedDirectories.insert(identity)
 
             let children: [URL]
             do {
                 children = try FileManager.default.contentsOfDirectory(
                     at: url,
-                    includingPropertiesForKeys: Array(FileMetadataReader.resourceKeys),
+                    includingPropertiesForKeys: Self.resourceKeysArray,
                     options: []
                 )
             } catch {
@@ -137,22 +150,64 @@ public struct FileEnumerator: Sendable {
                 return
             }
 
+            let sortedChildren = children.sorted { $0.lastPathComponent < $1.lastPathComponent }
             let prefix = canonicalPath == "/" ? "/" : canonicalPath + "/"
-            for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let childPath = prefix + child.lastPathComponent
-                try walk(
-                    url: child,
-                    canonicalPath: childPath,
-                    rootPath: rootPath,
-                    isRootEntry: false,
-                    includedKinds: includedKinds,
-                    files: &files,
-                    skipped: &skipped,
-                    dataless: &dataless,
-                    visitedDirectories: &visitedDirectories,
-                    recordedFilePaths: &recordedFilePaths,
-                    progress: progress
-                )
+            var subdirs: [PendingEntry] = []
+
+            var index = 0
+            while index < sortedChildren.count {
+                let batchEnd = min(index + Self.autoreleaseBatchSize, sortedChildren.count)
+                try autoreleasepool {
+                    for childIndex in index..<batchEnd {
+                        try cancellation.throwIfCancelled()
+                        let child = sortedChildren[childIndex]
+                        let childName = child.lastPathComponent
+                        let childPath = prefix + childName
+
+                        if PathGuard.isPackageOrRepositoryComponent(childName) {
+                            skipped.append(SkippedItem(path: childPath, reason: "package"))
+                            continue
+                        }
+
+                        var childInfo = stat()
+                        let childStat = childPath.withCString { lstat($0, &childInfo) }
+                        if childStat != 0 {
+                            skipped.append(SkippedItem(path: childPath, reason: "unreadable"))
+                            continue
+                        }
+
+                        let childMode = childInfo.st_mode & S_IFMT
+                        if childMode == S_IFLNK {
+                            skipped.append(SkippedItem(path: childPath, reason: "symlink"))
+                            continue
+                        }
+
+                        if childMode == S_IFDIR {
+                            subdirs.append(PendingEntry(canonicalPath: childPath, isRootEntry: false))
+                            continue
+                        }
+
+                        guard childMode == S_IFREG else {
+                            continue
+                        }
+
+                        handleRegularFile(
+                            url: child,
+                            canonicalPath: childPath,
+                            statInfo: childInfo,
+                            includedKinds: includedKinds,
+                            files: &files,
+                            skipped: &skipped,
+                            dataless: &dataless,
+                            progress: progress
+                        )
+                    }
+                }
+                index = batchEnd
+            }
+
+            for subdir in subdirs.reversed() {
+                pendingDirs.append(subdir)
             }
             return
         }
@@ -161,31 +216,47 @@ public struct FileEnumerator: Sendable {
             return
         }
 
-        if recordedFilePaths.contains(canonicalPath) {
-            return
-        }
+        handleRegularFile(
+            url: url,
+            canonicalPath: canonicalPath,
+            statInfo: info,
+            includedKinds: includedKinds,
+            files: &files,
+            skipped: &skipped,
+            dataless: &dataless,
+            progress: progress
+        )
+    }
 
-        if let includedKinds, !includedKinds.contains(FileContentAnalyzer.kind(for: canonicalPath)) {
-            recordedFilePaths.insert(canonicalPath)
+    private func handleRegularFile(
+        url: URL,
+        canonicalPath: String,
+        statInfo: stat,
+        includedKinds: Set<FileKind>?,
+        files: inout [FileRecord],
+        skipped: inout [SkippedItem],
+        dataless: inout [DatalessItem],
+        progress: ScanProgressHandler?
+    ) {
+        let kind = FileContentAnalyzer.kind(for: canonicalPath)
+        if let includedKinds, !includedKinds.contains(kind) {
             return
         }
 
         let metadata: FileMetadata
         do {
-            metadata = try FileMetadataReader.read(url: url, canonicalPath: canonicalPath, statInfo: info)
+            metadata = try FileMetadataReader.read(url: url, canonicalPath: canonicalPath, statInfo: statInfo)
         } catch {
             skipped.append(SkippedItem(path: canonicalPath, reason: "unreadable"))
             return
         }
 
         if datalessDetector.isDataless(url: url, values: metadata.resourceValues, bsdFlags: metadata.bsdFlags) {
-            recordedFilePaths.insert(metadata.path)
             dataless.append(DatalessItem(path: metadata.path, logicalSize: metadata.logicalSize))
             return
         }
 
         if metadata.logicalSize == 0 {
-            recordedFilePaths.insert(metadata.path)
             return
         }
 
@@ -194,7 +265,6 @@ public struct FileEnumerator: Sendable {
             return
         }
 
-        recordedFilePaths.insert(metadata.path)
         files.append(
             FileRecord(
                 path: metadata.path,
@@ -203,7 +273,8 @@ public struct FileEnumerator: Sendable {
                 volumeIdentifier: metadata.volumeIdentifier,
                 fileResourceIdentifier: metadata.fileResourceIdentifier,
                 linkCount: metadata.linkCount,
-                fileContentIdentifier: metadata.fileContentIdentifier
+                fileContentIdentifier: metadata.fileContentIdentifier,
+                kind: kind
             )
         )
         progress?(

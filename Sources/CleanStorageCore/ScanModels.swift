@@ -8,6 +8,7 @@ public struct FileRecord: Equatable, Sendable {
     public var fileResourceIdentifier: String
     public var linkCount: Int
     public var fileContentIdentifier: Int64?
+    public var kind: FileKind
 
     public init(
         path: String,
@@ -16,7 +17,8 @@ public struct FileRecord: Equatable, Sendable {
         volumeIdentifier: String,
         fileResourceIdentifier: String,
         linkCount: Int,
-        fileContentIdentifier: Int64?
+        fileContentIdentifier: Int64?,
+        kind: FileKind? = nil
     ) {
         self.path = path
         self.logicalSize = logicalSize
@@ -25,6 +27,7 @@ public struct FileRecord: Equatable, Sendable {
         self.fileResourceIdentifier = fileResourceIdentifier
         self.linkCount = linkCount
         self.fileContentIdentifier = fileContentIdentifier
+        self.kind = kind ?? FileContentAnalyzer.kind(for: path)
     }
 
     public var cloneDetectionAvailable: Bool {

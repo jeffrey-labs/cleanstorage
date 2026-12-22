@@ -138,7 +138,7 @@ public enum FileContentAnalyzer {
     public static func summarize(records: [FileRecord]) -> [FileKindSummary] {
         var counts: [FileKind: (count: Int, bytes: Int64)] = [:]
         for record in records {
-            let kind = kind(for: record.path)
+            let kind = record.kind
             let current = counts[kind] ?? (0, 0)
             counts[kind] = (current.count + 1, current.bytes + record.logicalSize)
         }

@@ -5,18 +5,27 @@ import SwiftUI
 
 struct DetailView: View {
     @Bindable var session: CleanStorageSession
+    @Bindable var storageSession: FolderStorageSession
     var section: SidebarSection
     var chooseFolder: () -> Void
+    var openDuplicateScanAt: (String) -> Void = { _ in }
 
     var body: some View {
         Group {
-            switch session.phase {
-            case .idle:
-                idleState
-            case .scanning:
-                scanningState
-            case .results, .confirmingTrash, .moving, .finished:
-                resultsState
+            if section == .storage {
+                FolderStorageView(
+                    storageSession: storageSession,
+                    onOpenDuplicateScan: openDuplicateScanAt
+                )
+            } else {
+                switch session.phase {
+                case .idle:
+                    idleState
+                case .scanning:
+                    scanningState
+                case .results, .confirmingTrash, .moving, .finished:
+                    resultsState
+                }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -120,6 +129,11 @@ struct DetailView: View {
             }
 
             switch section {
+            case .storage:
+                FolderStorageView(
+                    storageSession: storageSession,
+                    onOpenDuplicateScan: openDuplicateScanAt
+                )
             case .duplicates:
                 ScanResultFileList(session: session)
             case .analysis:
@@ -186,20 +200,52 @@ private struct ScanResultFileList: View {
                             .padding(.vertical, 10)
                         Divider()
                     } else {
-                        Text("已勾选的重复副本会在确认后移到废纸篓。每组至少保留 1 份。")
+                        HStack(spacing: 12) {
+                            Label(
+                                "发现 \(session.snapshot?.result.groups.count ?? 0) 组共 \(session.duplicateFileCount) 个重复文件，已选中 \(session.visibleSelectedTrashCount)/\(session.visibleSelectableTrashCount) 个重复副本（每组保留 1 份）",
+                                systemImage: "checklist"
+                            )
                             .font(.callout)
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
+
+                            Spacer()
+
+                            Toggle("仅看重复", isOn: showDuplicatesOnlyBinding)
+                                .toggleStyle(.checkbox)
+                                .controlSize(.small)
+
+                            Button {
+                                session.toggleSelectAllVisible()
+                            } label: {
+                                Label(
+                                    session.isAllVisibleSelectableChecked ? "已全选" : "全选",
+                                    systemImage: session.isAllVisibleSelectableChecked ? "checkmark.square.fill" : "square"
+                                )
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(session.isAllVisibleSelectableChecked ? .accentColor : nil)
+                            .controlSize(.small)
+                            .disabled(session.isBusy || session.visibleSelectableTrashCount == 0)
+
+                            Button("取消全选") {
+                                session.clearVisibleTrashSelection()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(session.isBusy || session.visibleSelectedTrashCount == 0)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
                         Divider()
                     }
 
                     List(files, id: \.path) { file in
                         FileRow(
                             path: file.path,
-                            kindText: DisplayText.fileKind(session.fileKind(for: file.path)),
+                            kindText: DisplayText.fileKind(file.kind),
                             sizeText: ByteFormat.string(file.allocatedSize),
                             role: session.role(for: file.path),
+                            duplicateGroupNumber: session.duplicateGroupNumber(for: file.path),
                             isSelected: session.selectedFilePath == file.path,
                             isChecked: session.isSelectedForTrash(file.path),
                             canToggle: session.canSelectForTrash(file.path),
@@ -222,6 +268,13 @@ private struct ScanResultFileList: View {
                 }
             }
         }
+    }
+
+    private var showDuplicatesOnlyBinding: Binding<Bool> {
+        Binding(
+            get: { session.showDuplicatesOnly },
+            set: { session.setShowDuplicatesOnly($0) }
+        )
     }
 }
 
@@ -297,6 +350,7 @@ private struct FileRow: View {
     var kindText: String
     var sizeText: String
     var role: FileRole
+    var duplicateGroupNumber: Int?
     var isSelected: Bool = false
     var isChecked: Bool = false
     var canToggle: Bool = false
@@ -309,14 +363,27 @@ private struct FileRow: View {
                 .toggleStyle(.checkbox)
                 .labelsHidden()
                 .disabled(!canToggle)
-                .help(canToggle ? "勾选后将移到废纸篓" : "此文件不能移到废纸篓")
+                .help(checkboxHelpText)
             HStack(alignment: .top, spacing: 12) {
-                Image(nsImage: NSWorkspace.shared.icon(forFile: path))
+                Image(nsImage: FileIconCache.icon(forPath: path))
                     .resizable()
                     .frame(width: 20, height: 20)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(URL(fileURLWithPath: path).lastPathComponent)
-                        .font(.body)
+                    HStack(spacing: 6) {
+                        Text(URL(fileURLWithPath: path).lastPathComponent)
+                            .font(.body.weight(duplicateGroupNumber != nil ? .medium : .regular))
+                        if let groupNumber = duplicateGroupNumber {
+                            Label("重复 #\(groupNumber)", systemImage: "doc.on.doc.fill")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    (isChecked ? Color.orange : Color.green).opacity(0.16),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(isChecked ? .orange : .green)
+                        }
+                    }
                     Text(path)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -337,13 +404,53 @@ private struct FileRow: View {
             .onTapGesture(perform: onSelect)
         }
         .padding(.vertical, 4)
-        .padding(.horizontal, 4)
-        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+        .padding(.horizontal, 6)
+        .background(rowBackground, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(rowBorderColor, lineWidth: duplicateGroupNumber != nil ? 1 : 0)
+        )
         .contextMenu {
             Button("在 Finder 中显示") {
                 NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
             }
         }
+    }
+
+    private var rowBackground: Color {
+        if isSelected {
+            return Color.accentColor.opacity(0.16)
+        }
+        if isChecked {
+            return Color.orange.opacity(0.08)
+        }
+        if duplicateGroupNumber != nil {
+            return Color.green.opacity(0.05)
+        }
+        return Color.clear
+    }
+
+    private var rowBorderColor: Color {
+        if isSelected {
+            return Color.accentColor.opacity(0.45)
+        }
+        if isChecked {
+            return Color.orange.opacity(0.35)
+        }
+        if duplicateGroupNumber != nil {
+            return Color.green.opacity(0.25)
+        }
+        return Color.clear
+    }
+
+    private var checkboxHelpText: String {
+        if isChecked {
+            return "已勾选：重复副本，确认后将移到废纸篓"
+        }
+        if duplicateGroupNumber != nil && !canToggle {
+            return "本组保留的最后一份，不能移到废纸篓"
+        }
+        return canToggle ? "勾选后将移到废纸篓" : "非重复文件，无需移到废纸篓"
     }
 
     private var checkedBinding: Binding<Bool> {
@@ -358,12 +465,14 @@ private struct RoleBadge: View {
     var role: FileRole
 
     var body: some View {
-        Text(title)
-            .font(.caption.weight(.semibold))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(color.opacity(0.15), in: Capsule())
-            .foregroundStyle(color)
+        if role != .unknown {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(color.opacity(0.15), in: Capsule())
+                .foregroundStyle(color)
+        }
     }
 
     private var title: String {
@@ -371,11 +480,11 @@ private struct RoleBadge: View {
         case .keep:
             return "保留"
         case .trash:
-            return "将移走"
+            return "已选中·待移走"
         case .skipped:
             return "跳过"
         case .unknown:
-            return "—"
+            return ""
         }
     }
 

@@ -28,38 +28,47 @@ public struct TrashMover: Sendable {
         var moved: [TrashItem] = []
         var failed: [SkippedItem] = []
 
+        var keptByDigest: [String: [TrashItem]] = [:]
+        for keeper in plan.kept {
+            if let digest = keeper.sha256, !digest.isEmpty {
+                keptByDigest[digest, default: []].append(keeper)
+            }
+        }
+
         for item in plan.pending {
-            if cancellation.isCancelled {
-                failed.append(SkippedItem(path: item.path, reason: "interrupted"))
-                continue
-            }
+            autoreleasepool {
+                if cancellation.isCancelled {
+                    failed.append(SkippedItem(path: item.path, reason: "interrupted"))
+                    return
+                }
 
-            if PathGuard.isProtected(item.path) {
-                failed.append(SkippedItem(path: item.path, reason: "protectedPath"))
-                continue
-            }
+                if PathGuard.isProtected(item.path) {
+                    failed.append(SkippedItem(path: item.path, reason: "protectedPath"))
+                    return
+                }
 
-            switch verifyPending(item) {
-            case .ok:
-                break
-            case .missing:
-                failed.append(SkippedItem(path: item.path, reason: "missing"))
-                continue
-            case .changed:
-                failed.append(SkippedItem(path: item.path, reason: "changed"))
-                continue
-            }
+                switch verifyPending(item) {
+                case .ok:
+                    break
+                case .missing:
+                    failed.append(SkippedItem(path: item.path, reason: "missing"))
+                    return
+                case .changed:
+                    failed.append(SkippedItem(path: item.path, reason: "changed"))
+                    return
+                }
 
-            guard hasVerifiedKeeper(for: item, in: plan) else {
-                failed.append(SkippedItem(path: item.path, reason: "keeperUnavailable"))
-                continue
-            }
+                guard hasVerifiedKeeper(for: item, keptByDigest: keptByDigest) else {
+                    failed.append(SkippedItem(path: item.path, reason: "keeperUnavailable"))
+                    return
+                }
 
-            do {
-                try trasher.trashItem(at: item.path)
-                moved.append(item)
-            } catch {
-                failed.append(SkippedItem(path: item.path, reason: "trashFailed"))
+                do {
+                    try trasher.trashItem(at: item.path)
+                    moved.append(item)
+                } catch {
+                    failed.append(SkippedItem(path: item.path, reason: "trashFailed"))
+                }
             }
         }
 
@@ -79,14 +88,15 @@ public struct TrashMover: Sendable {
         return matchesRecordedIdentity(item) ? .ok : .changed
     }
 
-    private func hasVerifiedKeeper(for item: TrashItem, in plan: TrashPlan) -> Bool {
-        guard let digest = item.sha256, !digest.isEmpty else {
+    private func hasVerifiedKeeper(for item: TrashItem, keptByDigest: [String: [TrashItem]]) -> Bool {
+        guard let digest = item.sha256, !digest.isEmpty,
+              let candidates = keptByDigest[digest]
+        else {
             return false
         }
 
-        return plan.kept.contains { keeper in
+        return candidates.contains { keeper in
             keeper.path != item.path
-                && keeper.sha256 == digest
                 && matchesRecordedIdentity(keeper)
         }
     }

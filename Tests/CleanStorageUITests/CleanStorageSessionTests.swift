@@ -320,6 +320,27 @@ final class CleanStorageSessionTests: XCTestCase {
         XCTAssertTrue(session.canTrash)
     }
 
+    func testSelectAllVisibleTogglesChecklistSelectionState() async {
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: .threeCopies),
+            trasher: FakeTrasher()
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+
+        XCTAssertEqual(session.visibleSelectableTrashCount, 2)
+        XCTAssertEqual(session.visibleSelectedTrashCount, 2)
+        XCTAssertTrue(session.isAllVisibleSelectableChecked)
+
+        session.toggleSelectAllVisible()
+        XCTAssertEqual(session.visibleSelectedTrashCount, 0)
+        XCTAssertFalse(session.isAllVisibleSelectableChecked)
+
+        session.toggleSelectAllVisible()
+        XCTAssertEqual(session.visibleSelectedTrashCount, 2)
+        XCTAssertTrue(session.isAllVisibleSelectableChecked)
+    }
+
     func testConfirmTrashUsesCheckboxSelection() async {
         let trasher = FakeTrasher()
         let session = CleanStorageSession(
@@ -395,6 +416,93 @@ final class CleanStorageSessionTests: XCTestCase {
 
         session.setResultKindFilter(nil)
         XCTAssertEqual(session.filteredResultFiles.count, 5)
+    }
+
+    func testMarksDuplicateGroupsChecksExtrasAndSupportsDuplicatesOnlyFilter() async {
+        let cloneSnapshot = ScanSnapshot(
+            result: ScanResult(
+                groups: [
+                    DuplicateGroup(
+                        sha256: "clone-hash",
+                        logicalSize: 8,
+                        reclaimableBytes: 0,
+                        files: [
+                            DuplicateFile(path: "/tmp/docs/clone-a.jpg", logicalSize: 8, allocatedSize: 4096),
+                            DuplicateFile(path: "/tmp/docs/clone-b.jpg", logicalSize: 8, allocatedSize: 4096)
+                        ],
+                        cloneDetectionUnavailable: false
+                    )
+                ],
+                skipped: [],
+                dataless: [],
+                reclaimableBytes: 0,
+                scannedFileCount: 3
+            ),
+            records: [
+                FileRecord(
+                    path: "/tmp/docs/00-unique.jpg",
+                    logicalSize: 12,
+                    allocatedSize: 4096,
+                    volumeIdentifier: "vol",
+                    fileResourceIdentifier: "1",
+                    linkCount: 1,
+                    fileContentIdentifier: 100
+                ),
+                FileRecord(
+                    path: "/tmp/docs/clone-a.jpg",
+                    logicalSize: 8,
+                    allocatedSize: 4096,
+                    volumeIdentifier: "vol",
+                    fileResourceIdentifier: "2",
+                    linkCount: 1,
+                    fileContentIdentifier: 200
+                ),
+                FileRecord(
+                    path: "/tmp/docs/clone-b.jpg",
+                    logicalSize: 8,
+                    allocatedSize: 4096,
+                    volumeIdentifier: "vol",
+                    fileResourceIdentifier: "3",
+                    linkCount: 1,
+                    fileContentIdentifier: 200
+                )
+            ]
+        )
+
+        let session = CleanStorageSession(
+            scanner: FakeScanner(snapshot: cloneSnapshot),
+            trasher: FakeTrasher()
+        )
+        session.selectPath("/tmp/docs")
+        await session.scan()
+
+        // Duplicate files are sorted to the top and marked with group number #1.
+        XCTAssertEqual(
+            session.resultFiles.map(\.path),
+            ["/tmp/docs/clone-a.jpg", "/tmp/docs/clone-b.jpg", "/tmp/docs/00-unique.jpg"]
+        )
+        XCTAssertTrue(session.isDuplicate("/tmp/docs/clone-a.jpg"))
+        XCTAssertTrue(session.isDuplicate("/tmp/docs/clone-b.jpg"))
+        XCTAssertFalse(session.isDuplicate("/tmp/docs/00-unique.jpg"))
+        XCTAssertEqual(session.duplicateGroupNumber(for: "/tmp/docs/clone-a.jpg"), 1)
+        XCTAssertEqual(session.duplicateGroupNumber(for: "/tmp/docs/clone-b.jpg"), 1)
+        XCTAssertNil(session.duplicateGroupNumber(for: "/tmp/docs/00-unique.jpg"))
+
+        // Duplicate extra copy is checked by default even for APFS clone copies.
+        XCTAssertFalse(session.isSelectedForTrash("/tmp/docs/clone-a.jpg"))
+        XCTAssertTrue(session.isSelectedForTrash("/tmp/docs/clone-b.jpg"))
+        XCTAssertTrue(session.canTrash)
+
+        session.setShowDuplicatesOnly(true)
+        XCTAssertEqual(
+            session.filteredResultFiles.map(\.path),
+            ["/tmp/docs/clone-a.jpg", "/tmp/docs/clone-b.jpg"]
+        )
+
+        session.clearTrashSelection()
+        XCTAssertTrue(session.selectedTrashPaths.isEmpty)
+        session.selectAllDuplicateExtras()
+        XCTAssertEqual(session.selectedTrashPaths, ["/tmp/docs/clone-b.jpg"])
     }
 }
 

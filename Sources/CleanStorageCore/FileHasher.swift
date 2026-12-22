@@ -32,7 +32,7 @@ public struct LiveFileHasher: FileHashing {
 
 public enum FileHasher {
     public static let chunkSize = 65_536
-    private static let fullReadBufferSize = 2 * 1024 * 1024
+    private static let fullReadBufferSize = 512 * 1024
     private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
     public static func partialDigest(path: String, logicalSize: Int64) throws -> String {
@@ -74,6 +74,7 @@ public enum FileHasher {
         }
         defer { close(fd) }
 
+        _ = fcntl(fd, F_NOCACHE, 1)
         _ = fcntl(fd, F_RDAHEAD, 1)
 
         var buffer = [UInt8](repeating: 0, count: fullReadBufferSize)

@@ -23,95 +23,118 @@ public struct DuplicateFinder: Sendable {
         in files: [FileRecord],
         progress: ScanProgressHandler?
     ) throws -> (groups: [DuplicateGroup], skipped: [SkippedItem]) {
-        let sizeCandidates = Dictionary(grouping: files, by: \.logicalSize)
-            .values
-            .filter { $0.count >= 2 }
-            .flatMap { $0 }
+        let totalCount: Int
+        var skipped: [SkippedItem] = []
+        let fullDigestByPath: [String: String]
+        let fullPhysicalGroups: [[FileRecord]]
 
-        let totalCount = sizeCandidates.count
-        progress?(
-            ScanProgress(
-                stage: .analyzingContent,
-                processedCount: 0,
-                totalCount: totalCount,
-                discoveredFileCount: files.count,
-                currentPath: sizeCandidates.first?.path
+        // Stage 1: size filter -> partial hash (scoped so intermediate buffers release before Stage 2).
+        do {
+            var countsBySize: [Int64: Int] = [:]
+            countsBySize.reserveCapacity(files.count)
+            for file in files {
+                countsBySize[file.logicalSize, default: 0] += 1
+            }
+
+            let sizeCandidates = files.filter { (countsBySize[$0.logicalSize] ?? 0) >= 2 }
+            countsBySize.removeAll(keepingCapacity: false)
+
+            totalCount = sizeCandidates.count
+            progress?(
+                ScanProgress(
+                    stage: .analyzingContent,
+                    processedCount: 0,
+                    totalCount: totalCount,
+                    discoveredFileCount: files.count,
+                    currentPath: sizeCandidates.first?.path
+                )
             )
-        )
 
-        guard !sizeCandidates.isEmpty else {
-            return ([], [])
-        }
+            guard !sizeCandidates.isEmpty else {
+                return ([], [])
+            }
 
-        // Group identical physical storage objects (hard links / APFS clones) so each is hashed once.
-        let physicalGroups = groupByPhysicalStorage(sizeCandidates)
+            // Group identical physical storage objects (hard links / APFS clones) so each is hashed once.
+            let physicalGroups = groupByPhysicalStorage(sizeCandidates)
 
-        let partialState = PartialHashState()
-        try runConcurrently(items: physicalGroups) { group in
-            let representative = group[0]
-            if let digest = try? hasher.partialDigest(path: representative.path, logicalSize: representative.logicalSize) {
-                let isFull = representative.logicalSize <= Int64(FileHasher.chunkSize * 2)
-                let count = partialState.recordSuccess(
-                    group: group,
-                    bucketKey: "\(representative.logicalSize)|\(digest)",
-                    fullDigest: isFull ? digest : nil
-                )
-                progress?(
-                    ScanProgress(
-                        stage: .analyzingContent,
-                        processedCount: count,
-                        totalCount: totalCount,
-                        discoveredFileCount: files.count,
-                        currentPath: representative.path
+            let partialState = PartialHashState()
+            try runConcurrently(items: physicalGroups) { group in
+                let representative = group[0]
+                if let digest = try? hasher.partialDigest(path: representative.path, logicalSize: representative.logicalSize) {
+                    let isFull = representative.logicalSize <= Int64(FileHasher.chunkSize * 2)
+                    let count = partialState.recordSuccess(
+                        group: group,
+                        bucketKey: "\(representative.logicalSize)|\(digest)",
+                        fullDigest: isFull ? digest : nil
                     )
-                )
-            } else {
-                for file in group {
-                    try cancellation.throwIfCancelled()
-                    do {
-                        let digest = try hasher.partialDigest(path: file.path, logicalSize: file.logicalSize)
-                        let isFull = file.logicalSize <= Int64(FileHasher.chunkSize * 2)
-                        let count = partialState.recordSuccess(
-                            group: [file],
-                            bucketKey: "\(file.logicalSize)|\(digest)",
-                            fullDigest: isFull ? digest : nil
+                    progress?(
+                        ScanProgress(
+                            stage: .analyzingContent,
+                            processedCount: count,
+                            totalCount: totalCount,
+                            discoveredFileCount: files.count,
+                            currentPath: representative.path
                         )
-                        progress?(
-                            ScanProgress(
-                                stage: .analyzingContent,
-                                processedCount: count,
-                                totalCount: totalCount,
-                                discoveredFileCount: files.count,
-                                currentPath: file.path
+                    )
+                } else {
+                    for file in group {
+                        try cancellation.throwIfCancelled()
+                        do {
+                            let digest = try hasher.partialDigest(path: file.path, logicalSize: file.logicalSize)
+                            let isFull = file.logicalSize <= Int64(FileHasher.chunkSize * 2)
+                            let count = partialState.recordSuccess(
+                                group: [file],
+                                bucketKey: "\(file.logicalSize)|\(digest)",
+                                fullDigest: isFull ? digest : nil
                             )
-                        )
-                    } catch {
-                        let count = partialState.recordSkipped(file.path)
-                        progress?(
-                            ScanProgress(
-                                stage: .analyzingContent,
-                                processedCount: count,
-                                totalCount: totalCount,
-                                discoveredFileCount: files.count,
-                                currentPath: file.path
+                            progress?(
+                                ScanProgress(
+                                    stage: .analyzingContent,
+                                    processedCount: count,
+                                    totalCount: totalCount,
+                                    discoveredFileCount: files.count,
+                                    currentPath: file.path
+                                )
                             )
-                        )
+                        } catch {
+                            let count = partialState.recordSkipped(file.path)
+                            progress?(
+                                ScanProgress(
+                                    stage: .analyzingContent,
+                                    processedCount: count,
+                                    totalCount: totalCount,
+                                    discoveredFileCount: files.count,
+                                    currentPath: file.path
+                                )
+                            )
+                        }
                     }
                 }
             }
+
+            try cancellation.throwIfCancelled()
+
+            let partialSnapshot = partialState.takeSnapshot()
+            skipped = partialSnapshot.skipped
+
+            let fullCandidates = partialSnapshot.buckets.values
+                .filter { $0.count >= 2 }
+                .flatMap { $0 }
+
+            var retainedDigests: [String: String] = [:]
+            if !partialSnapshot.fullDigestByPath.isEmpty {
+                retainedDigests.reserveCapacity(fullCandidates.count)
+                for candidate in fullCandidates {
+                    if let digest = partialSnapshot.fullDigestByPath[candidate.path] {
+                        retainedDigests[candidate.path] = digest
+                    }
+                }
+            }
+            fullDigestByPath = retainedDigests
+            fullPhysicalGroups = groupByPhysicalStorage(fullCandidates)
         }
 
-        try cancellation.throwIfCancelled()
-
-        let partialSnapshot = partialState.snapshot()
-        var skipped = partialSnapshot.skipped
-        let fullDigestByPath = partialSnapshot.fullDigestByPath
-
-        let fullCandidates = partialSnapshot.buckets.values
-            .filter { $0.count >= 2 }
-            .flatMap { $0 }
-
-        let fullPhysicalGroups = groupByPhysicalStorage(fullCandidates)
+        // Stage 2: full hash for partial-hash collisions.
         let fullState = FullHashState()
 
         try runConcurrently(items: fullPhysicalGroups) { group in
@@ -175,7 +198,7 @@ public struct DuplicateFinder: Sendable {
 
         try cancellation.throwIfCancelled()
 
-        let fullSnapshot = fullState.snapshot()
+        let fullSnapshot = fullState.takeSnapshot()
         skipped.append(contentsOf: fullSnapshot.skipped)
 
         let groups = fullSnapshot.buckets.compactMap { digest, bucket -> DuplicateGroup? in
@@ -220,7 +243,9 @@ public struct DuplicateFinder: Sendable {
         if workers <= 1 {
             for item in items {
                 try cancellation.throwIfCancelled()
-                try work(item)
+                try autoreleasepool {
+                    try work(item)
+                }
             }
             return
         }
@@ -233,7 +258,9 @@ public struct DuplicateFinder: Sendable {
                     return
                 }
                 do {
-                    try work(items[index])
+                    try autoreleasepool {
+                        try work(items[index])
+                    }
                 } catch {
                     coordinator.recordError(error)
                     return
@@ -311,10 +338,14 @@ private final class PartialHashState: @unchecked Sendable {
         return processedCount
     }
 
-    func snapshot() -> (buckets: [String: [FileRecord]], fullDigestByPath: [String: String], skipped: [SkippedItem]) {
+    func takeSnapshot() -> (buckets: [String: [FileRecord]], fullDigestByPath: [String: String], skipped: [SkippedItem]) {
         lock.lock()
         defer { lock.unlock() }
-        return (buckets, fullDigestByPath, skipped)
+        let result = (buckets, fullDigestByPath, skipped)
+        buckets.removeAll(keepingCapacity: false)
+        fullDigestByPath.removeAll(keepingCapacity: false)
+        skipped.removeAll(keepingCapacity: false)
+        return result
     }
 }
 
@@ -335,9 +366,12 @@ private final class FullHashState: @unchecked Sendable {
         skipped.append(SkippedItem(path: path, reason: "hashFailed"))
     }
 
-    func snapshot() -> (buckets: [String: [FileRecord]], skipped: [SkippedItem]) {
+    func takeSnapshot() -> (buckets: [String: [FileRecord]], skipped: [SkippedItem]) {
         lock.lock()
         defer { lock.unlock() }
-        return (buckets, skipped)
+        let result = (buckets, skipped)
+        buckets.removeAll(keepingCapacity: false)
+        skipped.removeAll(keepingCapacity: false)
+        return result
     }
 }

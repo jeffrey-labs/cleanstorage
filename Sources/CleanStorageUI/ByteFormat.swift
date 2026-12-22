@@ -2,6 +2,8 @@ import CleanStorageCore
 import Foundation
 
 public enum ByteFormat {
+    private static let bytesPerGB: Double = 1_000_000_000.0
+
     public static func string(_ bytes: Int64) -> String {
         if bytes <= 0 {
             return "0 KB"
@@ -15,6 +17,18 @@ public enum ByteFormat {
         formatter.includesUnit = true
         formatter.isAdaptive = true
         return formatter.string(fromByteCount: bytes)
+    }
+
+    /// Formats a byte count strictly in GB (decimal 10^9 bytes, matching macOS Finder).
+    public static func gigabytes(_ bytes: Int64) -> String {
+        if bytes <= 0 {
+            return "0.00 GB"
+        }
+        let gb = Double(bytes) / bytesPerGB
+        if gb < 0.01 {
+            return "< 0.01 GB"
+        }
+        return String(format: "%.2f GB", gb)
     }
 }
 

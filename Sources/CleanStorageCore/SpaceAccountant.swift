@@ -2,10 +2,24 @@ import Foundation
 
 public enum SpaceAccountant {
     public static func apply(groups: [DuplicateGroup], records: [FileRecord]) -> [DuplicateGroup] {
-        let recordsByPath = Dictionary(uniqueKeysWithValues: records.map { ($0.path, $0) })
+        guard !groups.isEmpty else {
+            return []
+        }
 
-        let scannedLinkCounts = Dictionary(grouping: records, by: \.fileResourceIdentifier)
-            .mapValues(\.count)
+        var neededPaths: Set<String> = []
+        for group in groups {
+            for file in group.files {
+                neededPaths.insert(file.path)
+            }
+        }
+
+        var recordsByPath: [String: FileRecord] = [:]
+        recordsByPath.reserveCapacity(neededPaths.count)
+        for record in records where neededPaths.contains(record.path) {
+            recordsByPath[record.path] = record
+        }
+
+        let scannedLinkCounts = scannedLinkCounts(for: records)
 
         return groups.map { group in
             var group = group

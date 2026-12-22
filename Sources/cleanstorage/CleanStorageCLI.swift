@@ -58,8 +58,13 @@ enum CleanStorageCLI {
             if cancellation.isCancelled {
                 exit(2)
             }
-            let output = options.wantsJSON ? try ScanReport.json(result) : ScanReport.text(result)
-            print(output)
+            if options.wantsJSON {
+                let data = try ScanReport.jsonData(result)
+                FileHandle.standardOutput.write(data)
+                FileHandle.standardOutput.write(Data([0x0A]))
+            } else {
+                ScanReport.writeText(result, to: .standardOutput)
+            }
             _ = signalSource
             exit(0)
         } catch {

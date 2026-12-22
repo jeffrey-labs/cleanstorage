@@ -1,11 +1,57 @@
 import Foundation
 
 public enum ScanReport {
-    public static func json(_ result: ScanResult) throws -> String {
+    public static func jsonData(_ result: ScanResult) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(result)
+        return try encoder.encode(result)
+    }
+
+    public static func json(_ result: ScanResult) throws -> String {
+        let data = try jsonData(result)
         return String(decoding: data, as: UTF8.self)
+    }
+
+    public static func writeText(_ result: ScanResult, to handle: FileHandle) {
+        func writeLine(_ line: String) {
+            var lineWithNewline = line
+            lineWithNewline.append("\n")
+            handle.write(Data(lineWithNewline.utf8))
+        }
+
+        writeLine("scannedFileCount: \(result.scannedFileCount)")
+        writeLine("reclaimableBytes: \(result.reclaimableBytes)")
+        writeLine("groups: \(result.groups.count)")
+
+        if !result.kindSummary.isEmpty {
+            writeLine("kinds: \(result.kindSummary.count)")
+            for item in result.kindSummary {
+                writeLine("  kind: \(item.kind.rawValue) files=\(item.fileCount) bytes=\(item.totalBytes)")
+            }
+        }
+
+        for (index, group) in result.groups.enumerated() {
+            writeLine("group \(index + 1):")
+            writeLine("  sha256: \(group.sha256)")
+            writeLine("  logicalSize: \(group.logicalSize)")
+            writeLine("  reclaimableBytes: \(group.reclaimableBytes)")
+            if group.cloneDetectionUnavailable {
+                writeLine("  cloneDetectionUnavailable: true")
+            }
+            for file in group.files {
+                writeLine("  file: \(file.path)")
+            }
+        }
+
+        writeLine("skipped: \(result.skipped.count)")
+        for item in result.skipped {
+            writeLine("  skipped: \(item.path) reason=\(item.reason)")
+        }
+
+        writeLine("dataless: \(result.dataless.count)")
+        for item in result.dataless {
+            writeLine("  dataless: \(item.path) logicalSize=\(item.logicalSize)")
+        }
     }
 
     public static func text(_ result: ScanResult) -> String {

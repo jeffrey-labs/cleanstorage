@@ -34,15 +34,16 @@ public final class CleanStorageSession {
     public private(set) var selectedTrashPaths: Set<String> = []
     public private(set) var selectedScanKinds: Set<FileKind> = Set(FileKind.allCases)
     public private(set) var activeResultKindFilter: FileKind?
+    public private(set) var showDuplicatesOnly: Bool = false
 
     private let scanner: any DuplicateScanning
     private let trasher: any DuplicateTrashing
     private var cancellation: ScanCancellation?
     private var baselinePlan: TrashPlan?
-    private var cachedResultFiles: [FileRecord] = []
-    private var recordsByPath: [String: FileRecord] = [:]
-    private var fileKindsByPath: [String: FileKind] = [:]
+    private var cachedFilteredResultFiles: [FileRecord]?
+    private var duplicateRecordsByPath: [String: FileRecord] = [:]
     private var digestByPathCache: [String: String] = [:]
+    private var duplicateGroupNumberByPath: [String: Int] = [:]
     private var scannedLinkCounts: [String: Int] = [:]
     private var duplicatePathSet: Set<String> = []
     private var skippedPathSet: Set<String> = []
@@ -74,18 +75,133 @@ public final class CleanStorageSession {
     }
 
     public var resultFiles: [FileRecord] {
-        cachedResultFiles
+        snapshot?.records ?? []
     }
 
     public var filteredResultFiles: [FileRecord] {
-        guard let filter = activeResultKindFilter else {
-            return cachedResultFiles
+        if let cachedFilteredResultFiles {
+            return cachedFilteredResultFiles
         }
-        return cachedResultFiles.filter { fileKind(for: $0.path) == filter }
+        return resultFiles
+    }
+
+    public func isDuplicate(_ path: String) -> Bool {
+        duplicatePathSet.contains(path)
+    }
+
+    public func duplicateGroupNumber(for path: String) -> Int? {
+        duplicateGroupNumberByPath[path]
+    }
+
+    public func setShowDuplicatesOnly(_ value: Bool) {
+        guard showDuplicatesOnly != value else { return }
+        showDuplicatesOnly = value
+        rebuildFilteredResultFiles()
+    }
+
+    public func selectAllDuplicateExtras() {
+        guard let snapshot, phase == .results || phase == .finished else { return }
+        selectedTrashPaths = defaultDuplicateTrashSelection(for: snapshot)
+        rebuildPlanFromSelection()
+    }
+
+    public func clearTrashSelection() {
+        guard phase == .results || phase == .finished else { return }
+        selectedTrashPaths = []
+        rebuildPlanFromSelection()
+    }
+
+    public var visibleSelectableTrashCount: Int {
+        guard let snapshot else { return 0 }
+        var total = 0
+        for group in snapshot.result.groups {
+            let eligible = group.files.filter { file in
+                guard !isSkippedFromTrash(file.path) else { return false }
+                if let filter = activeResultKindFilter {
+                    let kind = duplicateRecordsByPath[file.path]?.kind ?? FileContentAnalyzer.kind(for: file.path)
+                    return kind == filter
+                }
+                return true
+            }
+            if eligible.count >= 2 {
+                total += eligible.count - 1
+            }
+        }
+        return total
+    }
+
+    public var visibleSelectedTrashCount: Int {
+        guard let filter = activeResultKindFilter else {
+            return selectedTrashPaths.count
+        }
+        var count = 0
+        for path in selectedTrashPaths {
+            let kind = duplicateRecordsByPath[path]?.kind ?? FileContentAnalyzer.kind(for: path)
+            if kind == filter {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    public var isAllVisibleSelectableChecked: Bool {
+        let selectable = visibleSelectableTrashCount
+        return selectable > 0 && visibleSelectedTrashCount >= selectable
+    }
+
+    public func selectAllVisibleDuplicateExtras() {
+        guard let snapshot, phase == .results || phase == .finished else { return }
+        guard let filter = activeResultKindFilter else {
+            selectAllDuplicateExtras()
+            return
+        }
+
+        var updated = selectedTrashPaths
+        for group in snapshot.result.groups {
+            let eligible = group.files
+                .map(\.path)
+                .sorted()
+                .filter { path in
+                    guard !isSkippedFromTrash(path) else { return false }
+                    let kind = duplicateRecordsByPath[path]?.kind ?? FileContentAnalyzer.kind(for: path)
+                    return kind == filter
+                }
+            guard eligible.count >= 2 else { continue }
+            for path in eligible {
+                updated.remove(path)
+            }
+            for path in eligible.dropFirst() {
+                updated.insert(path)
+            }
+        }
+        selectedTrashPaths = updated
+        rebuildPlanFromSelection()
+    }
+
+    public func clearVisibleTrashSelection() {
+        guard phase == .results || phase == .finished else { return }
+        guard let filter = activeResultKindFilter else {
+            clearTrashSelection()
+            return
+        }
+
+        selectedTrashPaths = selectedTrashPaths.filter { path in
+            let kind = duplicateRecordsByPath[path]?.kind ?? FileContentAnalyzer.kind(for: path)
+            return kind != filter
+        }
+        rebuildPlanFromSelection()
+    }
+
+    public func toggleSelectAllVisible() {
+        if isAllVisibleSelectableChecked {
+            clearVisibleTrashSelection()
+        } else {
+            selectAllVisibleDuplicateExtras()
+        }
     }
 
     public func fileKind(for path: String) -> FileKind {
-        fileKindsByPath[path] ?? FileContentAnalyzer.kind(for: path)
+        duplicateRecordsByPath[path]?.kind ?? FileContentAnalyzer.kind(for: path)
     }
 
     public func isScanKindSelected(_ kind: FileKind) -> Bool {
@@ -116,7 +232,9 @@ public final class CleanStorageSession {
     }
 
     public func setResultKindFilter(_ kind: FileKind?) {
+        guard activeResultKindFilter != kind else { return }
         activeResultKindFilter = kind
+        rebuildFilteredResultFiles()
     }
 
     public var duplicateFileCount: Int {
@@ -192,32 +310,69 @@ public final class CleanStorageSession {
                 return
             }
 
-            self.snapshot = snapshot
-            self.cachedResultFiles = snapshot.records.sorted { $0.path < $1.path }
-            self.recordsByPath = Dictionary(uniqueKeysWithValues: snapshot.records.map { ($0.path, $0) })
-            self.fileKindsByPath = Dictionary(
-                uniqueKeysWithValues: snapshot.records.map { ($0.path, FileContentAnalyzer.kind(for: $0.path)) }
-            )
-            self.scannedLinkCounts = SpaceAccountant.scannedLinkCounts(for: snapshot.records)
+            var sortedSnapshot = snapshot
             var digests: [String: String] = [:]
             var duplicates: Set<String> = []
-            for group in snapshot.result.groups {
+            var groupNumbers: [String: Int] = [:]
+            for (index, group) in sortedSnapshot.result.groups.enumerated() {
+                let groupNumber = index + 1
                 for file in group.files {
                     digests[file.path] = group.sha256
                     duplicates.insert(file.path)
+                    groupNumbers[file.path] = groupNumber
                 }
             }
+
+            var dupRecords: [String: FileRecord] = [:]
+            dupRecords.reserveCapacity(duplicates.count)
+            var duplicateInodes: Set<String> = []
+            for record in sortedSnapshot.records where duplicates.contains(record.path) {
+                dupRecords[record.path] = record
+                duplicateInodes.insert(record.fileResourceIdentifier)
+            }
+
+            var linkCounts: [String: Int] = [:]
+            if !duplicateInodes.isEmpty {
+                linkCounts.reserveCapacity(duplicateInodes.count)
+                for record in sortedSnapshot.records where duplicateInodes.contains(record.fileResourceIdentifier) {
+                    linkCounts[record.fileResourceIdentifier, default: 0] += 1
+                }
+            }
+
+            sortedSnapshot.records.sort { lhs, rhs in
+                let leftGroup = groupNumbers[lhs.path]
+                let rightGroup = groupNumbers[rhs.path]
+                switch (leftGroup, rightGroup) {
+                case let (l?, r?) where l != r:
+                    return l < r
+                case (_?, nil):
+                    return true
+                case (nil, _?):
+                    return false
+                default:
+                    return lhs.path < rhs.path
+                }
+            }
+
+            self.snapshot = sortedSnapshot
+            self.duplicateRecordsByPath = dupRecords
+            self.scannedLinkCounts = linkCounts
             self.digestByPathCache = digests
             self.duplicatePathSet = duplicates
-            let planned = TrashPlanner.plan(groups: snapshot.result.groups, records: snapshot.records)
+            self.duplicateGroupNumberByPath = groupNumbers
+
+            let planned = TrashPlanner.plan(groups: sortedSnapshot.result.groups, records: sortedSnapshot.records)
             self.baselinePlan = planned
             self.skippedPathSet = Set(
-                snapshot.result.skipped.map(\.path) + planned.skipped.map(\.path)
+                sortedSnapshot.result.skipped.map(\.path) + planned.skipped.map(\.path)
             )
-            self.selectedTrashPaths = Set(planned.pending.map(\.path))
+            self.selectedTrashPaths = defaultDuplicateTrashSelection(for: sortedSnapshot)
             self.plan = planned
-            rebuildRoleCache()
-            self.contentSummary = FileContentAnalyzer.summarize(records: snapshot.records)
+            rebuildPlanFromSelection()
+            rebuildFilteredResultFiles()
+            self.contentSummary = sortedSnapshot.result.kindSummary.isEmpty && !sortedSnapshot.records.isEmpty
+                ? FileContentAnalyzer.summarize(records: sortedSnapshot.records)
+                : sortedSnapshot.result.kindSummary
             self.scanProgress = nil
             phase = .results
         } catch ScanFailure.interrupted {
@@ -361,14 +516,48 @@ public final class CleanStorageSession {
     }
 
     private func clearResultCaches() {
-        cachedResultFiles = []
-        recordsByPath = [:]
-        fileKindsByPath = [:]
+        cachedFilteredResultFiles = nil
+        duplicateRecordsByPath = [:]
         digestByPathCache = [:]
+        duplicateGroupNumberByPath = [:]
         scannedLinkCounts = [:]
         duplicatePathSet = []
         skippedPathSet = []
         roleByPath = [:]
+    }
+
+    private func rebuildFilteredResultFiles() {
+        guard showDuplicatesOnly || activeResultKindFilter != nil else {
+            cachedFilteredResultFiles = nil
+            return
+        }
+        cachedFilteredResultFiles = resultFiles.filter { record in
+            if showDuplicatesOnly && !duplicatePathSet.contains(record.path) {
+                return false
+            }
+            if let filter = activeResultKindFilter, record.kind != filter {
+                return false
+            }
+            return true
+        }
+    }
+
+    private func defaultDuplicateTrashSelection(for snapshot: ScanSnapshot) -> Set<String> {
+        var selected: Set<String> = []
+        for group in snapshot.result.groups {
+            let eligible = group.files
+                .map(\.path)
+                .sorted()
+                .filter { !isSkippedFromTrash($0) }
+            guard eligible.count >= 2 else {
+                continue
+            }
+            // Keep the first copy in each duplicate group; check all extra duplicate copies.
+            for path in eligible.dropFirst() {
+                selected.insert(path)
+            }
+        }
+        return selected
     }
 
     private func rebuildRoleCache() {
@@ -443,7 +632,7 @@ public final class CleanStorageSession {
         var pendingKeys: Set<String> = []
 
         for path in duplicatePathSet.sorted() {
-            guard let record = recordsByPath[path] else {
+            guard let record = duplicateRecordsByPath[path] else {
                 continue
             }
             if isSkippedFromTrash(path) {
@@ -459,7 +648,7 @@ public final class CleanStorageSession {
         }
 
         for item in pending {
-            guard let record = recordsByPath[item.path] else {
+            guard let record = duplicateRecordsByPath[item.path] else {
                 continue
             }
             let key = SpaceAccountant.storageKey(for: record)

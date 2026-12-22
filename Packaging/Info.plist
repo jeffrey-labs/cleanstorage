@@ -8,6 +8,8 @@
 	<string>CleanStorage</string>
 	<key>CFBundleExecutable</key>
 	<string>CleanStorageApp</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.cleanstorage.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>

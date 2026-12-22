@@ -20,14 +20,74 @@ struct FileAnalysisView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     summaryStrip
                     Divider()
+                    if session.visibleSelectableTrashCount > 0 || session.visibleSelectedTrashCount > 0 {
+                        HStack(spacing: 12) {
+                            Label(
+                                "已选中 \(session.visibleSelectedTrashCount)/\(session.visibleSelectableTrashCount) 个重复副本（每组保留 1 份）",
+                                systemImage: "checklist"
+                            )
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+
+                            Spacer()
+
+                            Button {
+                                session.toggleSelectAllVisible()
+                            } label: {
+                                Label(
+                                    session.isAllVisibleSelectableChecked ? "已全选" : "全选",
+                                    systemImage: session.isAllVisibleSelectableChecked ? "checkmark.square.fill" : "square"
+                                )
+                            }
+                            .buttonStyle(.bordered)
+                            .tint(session.isAllVisibleSelectableChecked ? .accentColor : nil)
+                            .controlSize(.small)
+                            .disabled(session.isBusy || session.visibleSelectableTrashCount == 0)
+
+                            Button("取消全选") {
+                                session.clearVisibleTrashSelection()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(session.isBusy || session.visibleSelectedTrashCount == 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        Divider()
+                    }
                     List(records, id: \.path, selection: selectedPath) { record in
-                        HStack {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: record.path))
+                        let isChecked = session.isSelectedForTrash(record.path)
+                        let canToggle = session.canSelectForTrash(record.path)
+                        HStack(spacing: 10) {
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { session.isSelectedForTrash(record.path) },
+                                    set: { session.setTrashSelection(record.path, selected: $0) }
+                                )
+                            )
+                            .toggleStyle(.checkbox)
+                            .labelsHidden()
+                            .disabled(!canToggle)
+                            Image(nsImage: FileIconCache.icon(forPath: record.path))
                                 .resizable()
                                 .frame(width: 16, height: 16)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(URL(fileURLWithPath: record.path).lastPathComponent)
-                                Text(DisplayText.fileKind(session.fileKind(for: record.path)))
+                                HStack(spacing: 6) {
+                                    Text(URL(fileURLWithPath: record.path).lastPathComponent)
+                                    if let groupNumber = session.duplicateGroupNumber(for: record.path) {
+                                        Text(isChecked ? "已选中 · 重复 #\(groupNumber)" : "重复 #\(groupNumber)")
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background(
+                                                (isChecked ? Color.orange : Color.green).opacity(0.16),
+                                                in: Capsule()
+                                            )
+                                            .foregroundStyle(isChecked ? .orange : .green)
+                                    }
+                                }
+                                Text(DisplayText.fileKind(record.kind))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -176,15 +236,7 @@ struct FileContentPreviewPane: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         case .image:
-            if let image = NSImage(contentsOfFile: path) {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: .infinity, maxHeight: 360)
-            } else {
-                Text("无法生成图片预览")
-                    .foregroundStyle(.secondary)
-            }
+            DownsampledImagePreview(path: path)
         case .binary(let hexPrefix):
             VStack(alignment: .leading, spacing: 8) {
                 Text("二进制内容（开头）")
@@ -206,6 +258,41 @@ struct FileContentPreviewPane: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Text(value)
+        }
+    }
+}
+
+private struct DownsampledImagePreview: View {
+    var path: String
+
+    @State private var thumbnail: NSImage?
+    @State private var didFinishLoading = false
+
+    var body: some View {
+        Group {
+            if let thumbnail {
+                Image(nsImage: thumbnail)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: 360)
+            } else if didFinishLoading {
+                Text("无法生成图片预览")
+                    .foregroundStyle(.secondary)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: 120)
+            }
+        }
+        .task(id: path) {
+            thumbnail = nil
+            didFinishLoading = false
+            let targetPath = path
+            let loaded = await Task.detached(priority: .userInitiated) {
+                ImageThumbnailLoader.loadThumbnail(path: targetPath)
+            }.value
+            guard !Task.isCancelled else { return }
+            thumbnail = loaded
+            didFinishLoading = true
         }
     }
 }

@@ -4,13 +4,29 @@ import SwiftUI
 
 struct ContentView: View {
     @State private var session = CleanStorageSession()
-    @State private var section: SidebarSection = .duplicates
+    @State private var storageSession = FolderStorageSession()
+    @State private var section: SidebarSection = .storage
 
     var body: some View {
         NavigationSplitView {
-            SidebarView(session: session, section: $section, chooseFolder: chooseFolder)
+            SidebarView(
+                session: session,
+                storageSession: storageSession,
+                section: $section,
+                chooseFolder: chooseFolder
+            )
         } detail: {
-            DetailView(session: session, section: section, chooseFolder: chooseFolder)
+            DetailView(
+                session: session,
+                storageSession: storageSession,
+                section: section,
+                chooseFolder: chooseFolder,
+                openDuplicateScanAt: { path in
+                    session.selectPath(path)
+                    section = .duplicates
+                    Task { await session.scan() }
+                }
+            )
         }
         .navigationSplitViewStyle(.balanced)
         .toolbar {
@@ -49,24 +65,29 @@ struct ContentView: View {
         }
         .frame(minWidth: 960, minHeight: 640)
         .task {
-            await openLaunchPathIfNeeded()
+            let launchedWithPath = await openLaunchPathIfNeeded()
+            if !launchedWithPath {
+                await storageSession.startInitialScanIfNeeded()
+            }
         }
     }
 
-    private func openLaunchPathIfNeeded() async {
+    private func openLaunchPathIfNeeded() async -> Bool {
         guard session.selectedPath == nil else {
-            return
+            return false
         }
         let arguments = CommandLine.arguments.dropFirst().filter { !$0.hasPrefix("-") }
         guard let path = arguments.first else {
-            return
+            return false
         }
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
-            return
+            return false
         }
+        section = .duplicates
         session.selectPath(path)
         await session.scan()
+        return true
     }
 
     private var confirmingTrash: Binding<Bool> {
@@ -110,6 +131,7 @@ struct ContentView: View {
 }
 
 enum SidebarSection: String, CaseIterable, Identifiable {
+    case storage
     case duplicates
     case analysis
     case skipped
@@ -119,6 +141,8 @@ enum SidebarSection: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
+        case .storage:
+            return "存储空间 (GB)"
         case .duplicates:
             return "重复文件"
         case .analysis:
@@ -132,6 +156,8 @@ enum SidebarSection: String, CaseIterable, Identifiable {
 
     var systemImage: String {
         switch self {
+        case .storage:
+            return "internaldrive.fill"
         case .duplicates:
             return "doc.on.doc"
         case .analysis:

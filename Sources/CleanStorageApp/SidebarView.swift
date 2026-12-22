@@ -4,6 +4,7 @@ import SwiftUI
 
 struct SidebarView: View {
     @Bindable var session: CleanStorageSession
+    @Bindable var storageSession: FolderStorageSession
     @Binding var section: SidebarSection
     var chooseFolder: () -> Void
 
@@ -107,10 +108,21 @@ struct SidebarView: View {
     }
 
     private func countText(for section: SidebarSection) -> String {
+        if section == .storage {
+            if let snapshot = storageSession.snapshot {
+                return ByteFormat.gigabytes(snapshot.totalAllocatedBytes)
+            }
+            if let vol = storageSession.volumeInfo, vol.usedBytes > 0 {
+                return ByteFormat.gigabytes(vol.usedBytes)
+            }
+            return "—"
+        }
         guard let result = session.snapshot?.result else {
             return "—"
         }
         switch section {
+        case .storage:
+            return "—"
         case .duplicates:
             return "\(session.duplicateFileCount)"
         case .analysis:
