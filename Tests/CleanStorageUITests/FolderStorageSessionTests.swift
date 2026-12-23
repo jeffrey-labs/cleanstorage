@@ -164,6 +164,93 @@ final class FolderStorageSessionTests: XCTestCase {
         XCTAssertEqual(session.currentItems.map(\.path), [virtualFiles.path])
         XCTAssertEqual(session.lastRemovalMessage, "已直接删除：keep")
     }
+
+    func testMultiSelectionAndBatchRemovalCollapseNestedSelections() async {
+        let parent = FolderStorageItem(
+            path: "/tmp/storage-batch/parent",
+            name: "parent",
+            allocatedBytes: 5_000_000_000,
+            logicalBytes: 5_000_000_000,
+            fileCount: 10,
+            subfolderCount: 1
+        )
+        let nestedChild = FolderStorageItem(
+            path: "/tmp/storage-batch/parent/child",
+            name: "child",
+            allocatedBytes: 2_000_000_000,
+            logicalBytes: 2_000_000_000,
+            fileCount: 4,
+            subfolderCount: 0
+        )
+        let sibling = FolderStorageItem(
+            path: "/tmp/storage-batch/sibling",
+            name: "sibling",
+            allocatedBytes: 3_000_000_000,
+            logicalBytes: 3_000_000_000,
+            fileCount: 6,
+            subfolderCount: 0
+        )
+        let virtualFiles = FolderStorageItem(
+            path: "/tmp/storage-batch/.__direct_files__",
+            name: "当前目录直接文件（1 个）",
+            allocatedBytes: 1_000_000_000,
+            logicalBytes: 1_000_000_000,
+            fileCount: 1,
+            subfolderCount: 0,
+            isDirectory: false
+        )
+        let snapshot = FolderStorageSnapshot(
+            rootPath: "/tmp/storage-batch",
+            totalAllocatedBytes: 9_000_000_000,
+            totalLogicalBytes: 9_000_000_000,
+            totalFileCount: 17,
+            unreadableDirectoryCount: 0,
+            volumeInfo: nil,
+            retainedDepth: 2,
+            childrenByParent: [
+                "/tmp/storage-batch": [parent, sibling, virtualFiles],
+                "/tmp/storage-batch/parent": [nestedChild]
+            ]
+        )
+
+        let remover = RecordingItemRemover()
+        let session = FolderStorageSession(
+            scanner: RecordingFolderScanner(snapshots: ["/tmp/storage-batch": snapshot]),
+            remover: remover
+        )
+        await session.scan(path: "/tmp/storage-batch")
+
+        // Non-removable virtual item cannot be selected.
+        session.setSelected(true, for: virtualFiles)
+        XCTAssertFalse(session.isSelected(virtualFiles))
+        XCTAssertFalse(session.canRemoveSelected)
+
+        // Select parent, nested child, and sibling.
+        session.setSelected(true, for: parent)
+        session.setSelected(true, for: nestedChild)
+        session.setSelected(true, for: sibling)
+        XCTAssertTrue(session.canRemoveSelected)
+        XCTAssertTrue(session.isAllCurrentSelectableChecked)
+        // Effective selection collapses nestedChild into parent so bytes are not double-counted.
+        XCTAssertEqual(session.effectiveSelectedItems.map(\.path), [parent.path, sibling.path])
+        XCTAssertEqual(session.selectedTotalBytes, 8_000_000_000)
+
+        session.requestSelectedRemoval(mode: .trash)
+        XCTAssertEqual(session.pendingRemoval?.items.map(\.path), [parent.path, sibling.path])
+        XCTAssertEqual(session.pendingRemoval?.mode, .trash)
+
+        if let pending = session.pendingRemoval {
+            session.cancelPendingRemoval()
+            await session.removeItems(pending.items, mode: pending.mode)
+        }
+
+        XCTAssertEqual(remover.recorded.map(\.path), [parent.path, sibling.path])
+        XCTAssertEqual(remover.recorded.map(\.mode), [.trash, .trash])
+        XCTAssertTrue(session.selectedPaths.isEmpty)
+        XCTAssertFalse(session.canRemoveSelected)
+        XCTAssertEqual(session.currentItems.map(\.path), [virtualFiles.path])
+        XCTAssertEqual(session.lastRemovalMessage, "已移到回收站 ♻️ 2 个文件夹")
+    }
 }
 
 private final class RecordingItemRemover: ItemRemoving, @unchecked Sendable {

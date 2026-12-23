@@ -28,17 +28,10 @@ private enum StorageDisplayMode: String, CaseIterable, Identifiable {
     }
 }
 
-private struct PendingFolderRemoval: Identifiable {
-    let id = UUID()
-    let item: FolderStorageItem
-    let mode: RemovalMode
-}
-
 struct FolderStorageView: View {
     @Bindable var storageSession: FolderStorageSession
     var onOpenDuplicateScan: (String) -> Void
     @State private var displayMode: StorageDisplayMode = .hierarchy
-    @State private var pendingRemoval: PendingFolderRemoval?
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 220, maximum: 300), spacing: 12)
@@ -109,33 +102,29 @@ struct FolderStorageView: View {
             Text(storageSession.errorMessage ?? "")
         }
         .alert(
-            pendingRemoval?.mode == .permanentDelete ? "确认永久删除文件夹？" : "确认移到回收站 ♻️？",
+            storageSession.pendingRemoval?.mode == .permanentDelete ? "确认永久删除文件夹？" : "确认移到回收站 ♻️？",
             isPresented: Binding(
-                get: { pendingRemoval != nil },
-                set: { if !$0 { pendingRemoval = nil } }
+                get: { storageSession.pendingRemoval != nil },
+                set: { if !$0 { storageSession.cancelPendingRemoval() } }
             ),
-            presenting: pendingRemoval
+            presenting: storageSession.pendingRemoval
         ) { target in
             Button("取消", role: .cancel) {
-                pendingRemoval = nil
+                storageSession.cancelPendingRemoval()
             }
             if target.mode == .permanentDelete {
                 Button("确认直接删除", role: .destructive) {
-                    pendingRemoval = nil
-                    Task { await storageSession.removeItem(target.item, mode: .permanentDelete) }
+                    storageSession.cancelPendingRemoval()
+                    Task { await storageSession.removeItems(target.items, mode: .permanentDelete) }
                 }
             } else {
                 Button("♻️ 移到回收站") {
-                    pendingRemoval = nil
-                    Task { await storageSession.removeItem(target.item, mode: .trash) }
+                    storageSession.cancelPendingRemoval()
+                    Task { await storageSession.removeItems(target.items, mode: .trash) }
                 }
             }
         } message: { target in
-            if target.mode == .permanentDelete {
-                Text("此操作将直接永久删除「\(target.item.name)」及其全部内容（\(ByteFormat.gigabytes(target.item.allocatedBytes))），无法从回收站恢复！\n\(target.item.path)")
-            } else {
-                Text("将把「\(target.item.name)」（\(ByteFormat.gigabytes(target.item.allocatedBytes))）移到回收站，之后可从废纸篓恢复。\n\(target.item.path)")
-            }
+            Text(removalConfirmationMessage(for: target))
         }
     }
 
@@ -256,6 +245,8 @@ struct FolderStorageView: View {
         return VStack(spacing: 0) {
             navigationBar
             Divider()
+            selectionActionBar
+            Divider()
 
             if items.isEmpty {
                 ContentUnavailableView(
@@ -276,6 +267,10 @@ struct FolderStorageView: View {
                                 parentTotalBytes: totalBytes,
                                 hasScannedSize: hasSizes,
                                 canRemove: storageSession.canRemove(item),
+                                isSelected: storageSession.isSelected(item),
+                                onToggleSelected: { selected in
+                                    storageSession.setSelected(selected, for: item)
+                                },
                                 onOpen: {
                                     guard item.isDirectory else { return }
                                     Task { await storageSession.openFolder(item.path) }
@@ -284,10 +279,10 @@ struct FolderStorageView: View {
                                     onOpenDuplicateScan(item.path)
                                 },
                                 onTrash: {
-                                    pendingRemoval = PendingFolderRemoval(item: item, mode: .trash)
+                                    storageSession.requestRemoval(items: [item], mode: .trash)
                                 },
                                 onDelete: {
-                                    pendingRemoval = PendingFolderRemoval(item: item, mode: .permanentDelete)
+                                    storageSession.requestRemoval(items: [item], mode: .permanentDelete)
                                 }
                             )
                         }
@@ -305,7 +300,7 @@ struct FolderStorageView: View {
                             storageSession: storageSession,
                             onDuplicateScan: onOpenDuplicateScan,
                             onRequestRemoval: { targetItem, mode in
-                                pendingRemoval = PendingFolderRemoval(item: targetItem, mode: mode)
+                                storageSession.requestRemoval(items: [targetItem], mode: mode)
                             }
                         )
                     }
@@ -392,6 +387,87 @@ struct FolderStorageView: View {
         .padding(.vertical, 10)
     }
 
+    private var selectionActionBar: some View {
+        let selectedCount = storageSession.effectiveSelectedItems.count
+        let selectableCount = storageSession.selectableCurrentItems.count
+
+        return HStack(spacing: 10) {
+            Label {
+                if selectedCount > 0 {
+                    Text("已选 \(selectedCount) 个文件夹（\(ByteFormat.gigabytes(storageSession.selectedTotalBytes))）")
+                        .font(.callout.weight(.medium).monospacedDigit())
+                } else {
+                    Text("勾选文件夹后可移到回收站或直接删除")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } icon: {
+                Image(systemName: selectedCount > 0 ? "checkmark.circle.fill" : "checklist")
+                    .foregroundStyle(selectedCount > 0 ? Color.accentColor : Color.secondary)
+            }
+
+            Spacer()
+
+            Button {
+                storageSession.toggleSelectAllCurrent()
+            } label: {
+                Label(
+                    storageSession.isAllCurrentSelectableChecked ? "已全选" : "全选",
+                    systemImage: storageSession.isAllCurrentSelectableChecked ? "checkmark.square.fill" : "square"
+                )
+            }
+            .buttonStyle(.bordered)
+            .tint(storageSession.isAllCurrentSelectableChecked ? .accentColor : nil)
+            .controlSize(.small)
+            .disabled(storageSession.isScanning || storageSession.isRemoving || selectableCount == 0)
+
+            Button("取消全选") {
+                storageSession.clearSelection()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(storageSession.isScanning || storageSession.isRemoving || storageSession.selectedPaths.isEmpty)
+
+            Button("♻️ 移到回收站") {
+                storageSession.requestSelectedRemoval(mode: .trash)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.small)
+            .disabled(!storageSession.canRemoveSelected)
+
+            Button("直接删除", role: .destructive) {
+                storageSession.requestSelectedRemoval(mode: .permanentDelete)
+            }
+            .buttonStyle(.bordered)
+            .tint(.red)
+            .controlSize(.small)
+            .disabled(!storageSession.canRemoveSelected)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(.bar)
+    }
+
+    private func removalConfirmationMessage(for target: PendingFolderRemoval) -> String {
+        if target.items.count == 1, let item = target.items.first {
+            if target.mode == .permanentDelete {
+                return "此操作将直接永久删除「\(item.name)」及其全部内容（\(ByteFormat.gigabytes(item.allocatedBytes))），无法从回收站恢复！\n\(item.path)"
+            } else {
+                return "将把「\(item.name)」（\(ByteFormat.gigabytes(item.allocatedBytes))）移到回收站，之后可从废纸篓恢复。\n\(item.path)"
+            }
+        }
+
+        let previewNames = target.items.prefix(5).map(\.name).joined(separator: "、")
+        let suffix = target.items.count > 5 ? " 等共 \(target.items.count) 个文件夹" : ""
+        let sizeText = ByteFormat.gigabytes(target.totalAllocatedBytes)
+        if target.mode == .permanentDelete {
+            return "此操作将直接永久删除选中的 \(target.items.count) 个文件夹（合计 \(sizeText)），无法从回收站恢复！\n\(previewNames)\(suffix)"
+        } else {
+            return "将把选中的 \(target.items.count) 个文件夹（合计 \(sizeText)）移到回收站，之后可从废纸篓恢复。\n\(previewNames)\(suffix)"
+        }
+    }
+
     private func chooseFolderAndScan() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -444,6 +520,10 @@ private struct FolderHierarchyNodeView: View {
                     parentTotalBytes: parentTotalBytes,
                     hasScannedSize: hasScannedSize,
                     canRemove: storageSession.canRemove(item),
+                    isSelected: storageSession.isSelected(item),
+                    onToggleSelected: { selected in
+                        storageSession.setSelected(selected, for: item)
+                    },
                     onOpen: {
                         Task { await storageSession.openFolder(item.path) }
                     },
@@ -464,6 +544,10 @@ private struct FolderHierarchyNodeView: View {
                 parentTotalBytes: parentTotalBytes,
                 hasScannedSize: hasScannedSize,
                 canRemove: storageSession.canRemove(item),
+                isSelected: storageSession.isSelected(item),
+                onToggleSelected: { selected in
+                    storageSession.setSelected(selected, for: item)
+                },
                 onOpen: {
                     guard item.isDirectory else { return }
                     Task { await storageSession.openFolder(item.path) }
@@ -487,6 +571,8 @@ private struct FolderStorageTile: View {
     var parentTotalBytes: Int64
     var hasScannedSize: Bool
     var canRemove: Bool
+    var isSelected: Bool
+    var onToggleSelected: (Bool) -> Void
     var onOpen: () -> Void
     var onDuplicateScan: () -> Void
     var onTrash: () -> Void
@@ -500,6 +586,19 @@ private struct FolderStorageTile: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { isSelected },
+                        set: { onToggleSelected($0) }
+                    )
+                )
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+                .disabled(!canRemove)
+                .padding(.top, 2)
+                .help(canRemove ? (isSelected ? "取消勾选" : "勾选以批量操作") : "受系统保护或不可直接删除")
+
                 Image(systemName: item.isDirectory ? "folder.fill" : "doc.on.doc")
                     .font(.title2)
                     .foregroundStyle(item.isDirectory ? Color.accentColor : Color.secondary)
@@ -579,30 +678,23 @@ private struct FolderStorageTile: View {
                         .foregroundStyle(.tertiary)
                 }
             }
-
-            if canRemove {
-                HStack(spacing: 8) {
-                    Button("♻️ 回收站", action: onTrash)
-                        .buttonStyle(.bordered)
-                        .tint(.orange)
-                        .controlSize(.mini)
-                    Button("直接删除", role: .destructive, action: onDelete)
-                        .buttonStyle(.bordered)
-                        .tint(.red)
-                        .controlSize(.mini)
-                    Spacer()
-                }
-            }
         }
         .padding(14)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        .background(
+            isSelected
+                ? Color.accentColor.opacity(0.08)
+                : Color(nsColor: .controlBackgroundColor),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 10)
                 .strokeBorder(
-                    hasScannedSize && share >= 0.35
-                        ? Color.orange.opacity(0.35)
-                        : Color.secondary.opacity(0.18),
-                    lineWidth: 1
+                    isSelected
+                        ? Color.accentColor
+                        : (hasScannedSize && share >= 0.35
+                            ? Color.orange.opacity(0.35)
+                            : Color.secondary.opacity(0.18)),
+                    lineWidth: isSelected ? 1.5 : 1
                 )
         )
         .contentShape(RoundedRectangle(cornerRadius: 10))
@@ -651,6 +743,8 @@ private struct FolderStorageRow: View {
     var parentTotalBytes: Int64
     var hasScannedSize: Bool
     var canRemove: Bool
+    var isSelected: Bool
+    var onToggleSelected: (Bool) -> Void
     var onOpen: () -> Void
     var onDuplicateScan: () -> Void
     var onTrash: () -> Void
@@ -663,6 +757,18 @@ private struct FolderStorageRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { isSelected },
+                    set: { onToggleSelected($0) }
+                )
+            )
+            .toggleStyle(.checkbox)
+            .labelsHidden()
+            .disabled(!canRemove)
+            .help(canRemove ? (isSelected ? "取消勾选" : "勾选以批量操作") : "受系统保护或不可直接删除")
+
             Image(systemName: item.isDirectory ? "folder.fill" : "doc.on.doc")
                 .font(.title3)
                 .foregroundStyle(item.isDirectory ? Color.accentColor : Color.secondary)
@@ -731,26 +837,6 @@ private struct FolderStorageRow: View {
                                 .monospacedDigit()
                         }
                     }
-                }
-            }
-
-            if canRemove {
-                HStack(spacing: 6) {
-                    Button(action: onTrash) {
-                        Text("♻️")
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.orange)
-                    .controlSize(.small)
-                    .help("移到回收站")
-
-                    Button(role: .destructive, action: onDelete) {
-                        Image(systemName: "trash.slash")
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.red)
-                    .controlSize(.small)
-                    .help("直接删除（不可恢复）")
                 }
             }
 

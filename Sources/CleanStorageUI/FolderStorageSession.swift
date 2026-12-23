@@ -22,6 +22,22 @@ public struct LiveFolderStorageScanner: FolderStorageScanning {
     }
 }
 
+public struct PendingFolderRemoval: Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public let items: [FolderStorageItem]
+    public let mode: RemovalMode
+
+    public init(id: UUID = UUID(), items: [FolderStorageItem], mode: RemovalMode) {
+        self.id = id
+        self.items = items
+        self.mode = mode
+    }
+
+    public var totalAllocatedBytes: Int64 {
+        items.reduce(Int64(0)) { $0 + $1.allocatedBytes }
+    }
+}
+
 @MainActor
 @Observable
 public final class FolderStorageSession {
@@ -34,6 +50,8 @@ public final class FolderStorageSession {
     public private(set) var progress: FolderScanProgress?
     public private(set) var errorMessage: String?
     public private(set) var lastRemovalMessage: String?
+    public private(set) var selectedPaths: Set<String> = []
+    public var pendingRemoval: PendingFolderRemoval?
     public var searchQuery: String = ""
 
     private let scanner: any FolderStorageScanning
@@ -130,6 +148,8 @@ public final class FolderStorageSession {
 
         errorMessage = nil
         searchQuery = ""
+        selectedPaths.removeAll()
+        pendingRemoval = nil
         currentPath = path
         isScanning = true
         progress = FolderScanProgress(
@@ -183,12 +203,14 @@ public final class FolderStorageSession {
         guard !isScanning else { return }
         if cachedChildrenByParent[path] != nil {
             searchQuery = ""
+            selectedPaths.removeAll()
             unscannedFallbackItems = []
             currentPath = path
             return
         }
         if isAncestor(path, of: currentPath) {
             searchQuery = ""
+            selectedPaths.removeAll()
             currentPath = path
             unscannedFallbackItems = path == "/"
                 ? initialRootDirectories
@@ -203,6 +225,7 @@ public final class FolderStorageSession {
         let parent = (currentPath as NSString).deletingLastPathComponent
         let target = parent.isEmpty ? "/" : parent
         searchQuery = ""
+        selectedPaths.removeAll()
         currentPath = target
         if cachedChildrenByParent[target] != nil {
             unscannedFallbackItems = []
@@ -261,9 +284,118 @@ public final class FolderStorageSession {
         return PathGuard.isRemovable(item.path)
     }
 
+    public func isSelected(_ item: FolderStorageItem) -> Bool {
+        selectedPaths.contains(item.path)
+    }
+
+    public func setSelected(_ selected: Bool, for item: FolderStorageItem) {
+        if selected {
+            guard canRemove(item) else { return }
+            selectedPaths.insert(item.path)
+        } else {
+            selectedPaths.remove(item.path)
+        }
+    }
+
+    public func toggleSelection(_ item: FolderStorageItem) {
+        setSelected(!isSelected(item), for: item)
+    }
+
+    public func clearSelection() {
+        selectedPaths.removeAll()
+    }
+
+    public var selectableCurrentItems: [FolderStorageItem] {
+        currentItems.filter { canRemove($0) }
+    }
+
+    public var isAllCurrentSelectableChecked: Bool {
+        let selectable = selectableCurrentItems
+        return !selectable.isEmpty && selectable.allSatisfy { selectedPaths.contains($0.path) }
+    }
+
+    public func toggleSelectAllCurrent() {
+        let selectable = selectableCurrentItems
+        guard !selectable.isEmpty else { return }
+        if isAllCurrentSelectableChecked {
+            for item in selectable {
+                selectedPaths.remove(item.path)
+            }
+        } else {
+            for item in selectable {
+                selectedPaths.insert(item.path)
+            }
+        }
+    }
+
+    public var selectedItems: [FolderStorageItem] {
+        guard !selectedPaths.isEmpty else { return [] }
+        var byPath: [String: FolderStorageItem] = [:]
+        for item in currentItems where selectedPaths.contains(item.path) {
+            byPath[item.path] = item
+        }
+        if byPath.count < selectedPaths.count {
+            for children in cachedChildrenByParent.values {
+                for item in children where selectedPaths.contains(item.path) && byPath[item.path] == nil {
+                    byPath[item.path] = item
+                }
+            }
+        }
+        if byPath.count < selectedPaths.count {
+            for item in initialRootDirectories where selectedPaths.contains(item.path) && byPath[item.path] == nil {
+                byPath[item.path] = item
+            }
+            for item in unscannedFallbackItems where selectedPaths.contains(item.path) && byPath[item.path] == nil {
+                byPath[item.path] = item
+            }
+        }
+        return byPath.values.sorted { lhs, rhs in
+            if lhs.allocatedBytes != rhs.allocatedBytes {
+                return lhs.allocatedBytes > rhs.allocatedBytes
+            }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
+    }
+
+    public var effectiveSelectedItems: [FolderStorageItem] {
+        collapseNestedItems(selectedItems)
+    }
+
+    public var selectedTotalBytes: Int64 {
+        effectiveSelectedItems.reduce(Int64(0)) { $0 + $1.allocatedBytes }
+    }
+
+    public var canRemoveSelected: Bool {
+        !isScanning && !isRemoving && !effectiveSelectedItems.filter { canRemove($0) }.isEmpty
+    }
+
+    public func requestRemoval(items: [FolderStorageItem], mode: RemovalMode) {
+        let removable = collapseNestedItems(items).filter { canRemove($0) }
+        guard !removable.isEmpty else { return }
+        pendingRemoval = PendingFolderRemoval(items: removable, mode: mode)
+    }
+
+    public func requestSelectedRemoval(mode: RemovalMode) {
+        requestRemoval(items: selectedItems, mode: mode)
+    }
+
+    public func cancelPendingRemoval() {
+        pendingRemoval = nil
+    }
+
     public func removeItem(_ item: FolderStorageItem, mode: RemovalMode) async {
-        guard canRemove(item) else {
-            errorMessage = "系统保护路径，禁止删除：\(item.path)"
+        await removeItems([item], mode: mode)
+    }
+
+    public func removeItems(_ items: [FolderStorageItem], mode: RemovalMode) async {
+        let collapsed = collapseNestedItems(items)
+        guard !collapsed.isEmpty else { return }
+
+        let removable = collapsed.filter { canRemove($0) }
+        guard !removable.isEmpty else {
+            if let first = collapsed.first {
+                errorMessage = "系统保护路径，禁止删除：\(first.path)"
+            }
             return
         }
 
@@ -271,25 +403,67 @@ public final class FolderStorageSession {
         errorMessage = nil
         lastRemovalMessage = nil
         let remover = self.remover
-        let targetPath = item.path
 
-        do {
-            try await Task.detached(priority: .userInitiated) {
-                try remover.remove(path: targetPath, mode: mode)
-            }.value
+        var succeeded: [FolderStorageItem] = []
+        var failures: [String] = []
 
-            pruneRemovedItemFromCache(item)
+        for item in removable {
+            let targetPath = item.path
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try remover.remove(path: targetPath, mode: mode)
+                }.value
+                pruneRemovedItemFromCache(item)
+                removeSelectedPathAndDescendants(of: targetPath)
+                succeeded.append(item)
+            } catch {
+                failures.append("\(item.name)（\(error.localizedDescription)）")
+            }
+        }
+
+        if !succeeded.isEmpty {
             if let refreshedVolume = VolumeStorageInfo.current(for: "/") {
                 volumeInfo = refreshedVolume
             }
             let verb = mode == .permanentDelete ? "已直接删除" : "已移到回收站 ♻️"
-            lastRemovalMessage = "\(verb)：\(item.name)"
-        } catch {
+            if succeeded.count == 1, let only = succeeded.first {
+                lastRemovalMessage = "\(verb)：\(only.name)"
+            } else {
+                lastRemovalMessage = "\(verb) \(succeeded.count) 个文件夹"
+            }
+        }
+
+        if !failures.isEmpty {
             let verb = mode == .permanentDelete ? "直接删除" : "移到回收站"
-            errorMessage = "\(verb)失败：\(error.localizedDescription)"
+            errorMessage = "\(verb)失败：\(failures.joined(separator: "；"))"
         }
 
         isRemoving = false
+    }
+
+    private func collapseNestedItems(_ items: [FolderStorageItem]) -> [FolderStorageItem] {
+        var uniqueByPath: [String: FolderStorageItem] = [:]
+        for item in items {
+            uniqueByPath[item.path] = item
+        }
+        let paths = Set(uniqueByPath.keys)
+        return uniqueByPath.values
+            .filter { candidate in
+                !paths.contains { other in
+                    isAncestor(other, of: candidate.path)
+                }
+            }
+            .sorted { lhs, rhs in
+                if lhs.allocatedBytes != rhs.allocatedBytes {
+                    return lhs.allocatedBytes > rhs.allocatedBytes
+                }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+    }
+
+    private func removeSelectedPathAndDescendants(of removedPath: String) {
+        let prefix = removedPath == "/" ? "/" : removedPath + "/"
+        selectedPaths = selectedPaths.filter { $0 != removedPath && !$0.hasPrefix(prefix) }
     }
 
     private func pruneRemovedItemFromCache(_ item: FolderStorageItem) {

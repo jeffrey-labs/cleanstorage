@@ -48,14 +48,22 @@ struct ContentView: View {
                 }
 
                 Button("♻️ 移到回收站") {
-                    session.beginTrashPreview(mode: .trash)
+                    if section == .storage {
+                        storageSession.requestSelectedRemoval(mode: .trash)
+                    } else {
+                        session.beginTrashPreview(mode: .trash)
+                    }
                 }
-                .disabled(!session.canTrash)
+                .disabled(section == .storage ? !storageSession.canRemoveSelected : !session.canTrash)
 
                 Button("直接删除", role: .destructive) {
-                    session.beginTrashPreview(mode: .permanentDelete)
+                    if section == .storage {
+                        storageSession.requestSelectedRemoval(mode: .permanentDelete)
+                    } else {
+                        session.beginTrashPreview(mode: .permanentDelete)
+                    }
                 }
-                .disabled(!session.canTrash)
+                .disabled(section == .storage ? !storageSession.canRemoveSelected : !session.canTrash)
             }
         }
         .sheet(isPresented: confirmingTrash) {
